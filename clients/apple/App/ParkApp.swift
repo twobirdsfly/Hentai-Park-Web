@@ -474,7 +474,12 @@ private enum LibraryDestination {
 
     var body: some View {
         GeometryReader { geometry in
-            let wide = geometry.size.width >= (textSize.isAccessibilityCategory ? 1024 : 740)
+            let fitsColumns = geometry.size.width >= (textSize.isAccessibilityCategory ? 1024 : 740)
+            #if os(iOS)
+            let wide = UIDevice.current.userInterfaceIdiom == .pad && fitsColumns
+            #else
+            let wide = fitsColumns
+            #endif
             if wide {
                 HStack(spacing: 0) {
                     if geometry.size.width >= (textSize.isAccessibilityCategory ? 1280 : 1000) {
@@ -810,6 +815,61 @@ private enum LibraryDestination {
     }
 }
 
+#if os(iOS)
+@MainActor private struct ReaderHardwareKeys: UIViewRepresentable {
+    let rtl: Bool
+    let vertical: Bool
+    let canAdvance: (Int32) -> Bool
+    let advance: (Int32) -> Void
+
+    func makeUIView(context: Context) -> Target { Target() }
+
+    func updateUIView(_ target: Target, context: Context) {
+        let horizontal: Int32 = rtl ? 1 : -1
+        var steps = [UIKeyCommand.inputLeftArrow: horizontal, UIKeyCommand.inputRightArrow: -horizontal,
+                     UIKeyCommand.inputPageUp: -1, UIKeyCommand.inputPageDown: 1]
+        if vertical {
+            steps[UIKeyCommand.inputUpArrow] = -1
+            steps[UIKeyCommand.inputDownArrow] = 1
+        }
+        target.advance = advance
+        target.update(steps.filter { canAdvance($0.value) })
+    }
+
+    final class Target: UIView {
+        private var steps: [String: Int32] = [:]
+        var advance: ((Int32) -> Void)?
+        override var canBecomeFirstResponder: Bool { true }
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            becomeFirstResponder()
+        }
+
+        func update(_ next: [String: Int32]) {
+            guard steps != next else { return }
+            for command in keyCommands ?? [] {
+                if let input = command.input, steps[input] != nil, next[input] == nil { removeKeyCommand(command) }
+            }
+            for key in next.keys.sorted() where steps[key] == nil {
+                let command = UIKeyCommand(input: key, modifierFlags: [], action: #selector(turn(_:)))
+                command.wantsPriorityOverSystemBehavior = true
+                command.allowsAutomaticMirroring = false
+                addKeyCommand(command)
+            }
+            steps = next
+        }
+
+        @objc private func turn(_ command: UIKeyCommand) {
+            guard window?.isKeyWindow == true, let input = command.input, let delta = steps[input] else { return }
+            advance?(delta)
+        }
+    }
+}
+#endif
+
 @MainActor struct PageReader: View {
     let incognito:Bool
     let tr:(String)->String
@@ -1002,16 +1062,10 @@ private enum LibraryDestination {
         #if os(iOS)
         .statusBar(hidden: !controlsVisible)
         .background {
-            if !busy, !obscured, originalSelection == nil, !showAppearance, zoomAnchor == nil {
-                let mode = readingSettings?.effective
-                readerShortcut(.leftArrow, mode == .rightToLeft ? 1 : -1)
-                readerShortcut(.rightArrow, mode == .rightToLeft ? -1 : 1)
-                readerShortcut(.pageUp, -1)
-                readerShortcut(.pageDown, 1)
-                if mode == .vertical {
-                    readerShortcut(.upArrow, -1)
-                    readerShortcut(.downArrow, 1)
-                }
+            if phase == .active, !busy, !obscured, originalSelection == nil, !showAppearance, zoomAnchor == nil {
+                ReaderHardwareKeys(rtl: readingSettings?.effective == .rightToLeft,
+                                   vertical: readingSettings?.effective == .vertical,
+                                   canAdvance: canAdvance, advance: { advance($0) })
             }
         }
         .background(ReaderSceneOrientation(preference: obscured ? "auto" : appearance?.orientation ?? "auto") { orientationDenied = $0 })
@@ -1067,14 +1121,6 @@ private enum LibraryDestination {
     }
 
     private var holdingDisplay: Bool { phase == .active && !obscured && appearance?.keepAwake == true }
-    #if os(iOS)
-    private func readerShortcut(_ key: KeyEquivalent, _ delta: Int32) -> some View {
-        Button(tr(delta > 0 ? "下一页" : "上一页")) { advance(delta) }
-            .keyboardShortcut(key, modifiers: [], localization: .withoutMirroring)
-            .disabled(!canAdvance(delta))
-            .frame(width: 0, height: 0).clipped().accessibilityHidden(true).allowsHitTesting(false)
-    }
-    #endif
     private func originalButton(_ index: Int32) -> some View {
         Button(tr("第 {value0} 页").replacingOccurrences(of: "{value0}", with: String(index + 1))) {
             originalSelection = OriginalSelection(id: index)
@@ -1216,8 +1262,23 @@ private struct VisibleComicRows: PreferenceKey {
     let tr: (String) -> String
     let original: (Int32) -> Void
     let visible: (Int32) -> Void
-    @Namespace private var viewport
-    @State private var aligned = false
+    @State private var initialized = false
+    @State private var aligningTo: Int32?
+
+    private static func visibleRow(_ rows: [Int32: CGFloat], in frame: CGRect, waitingFor target: Int32?) -> Int32? {
+        guard frame.height > 0 else { return nil }
+        let center = frame.midY
+        if let target {
+            // 恢复或键盘定位经过滚动过渡帧，只有目标页已经对齐才接受新的可见页。
+            guard let y = rows[target], abs(y - center) <= 2 else { return nil }
+            return target
+        }
+        return rows.filter { abs($0.value - center) <= frame.height / 2 + 1 }
+            .min { a, b in
+                let da = abs(a.value - center), db = abs(b.value - center)
+                return da == db ? a.key < b.key : da < db
+            }?.key
+    }
 
     var body: some View {
         GeometryReader { area in
@@ -1233,26 +1294,29 @@ private struct VisibleComicRows: PreferenceKey {
                                 }
                                 .background(GeometryReader { row in
                                     Color.clear.preference(key: VisibleComicRows.self,
-                                        value: [Int32(n): row.frame(in: .named(viewport)).midY])
+                                        value: [Int32(n): row.frame(in: .global).midY])
                                 })
                         }
                     }
-                }.coordinateSpace(name: viewport)
-                 .accessibilityIdentifier("reader-scroll-viewport")
-                 .onAppear { reader.scrollTo(Int(initial), anchor: .center) }
-                 .onChange(of: jump) { value in
-                     if let value { reader.scrollTo(Int(value), anchor: .center) }
-                 }
-                 .onPreferenceChange(VisibleComicRows.self) { rows in
-                     guard let nearest = rows.min(by: {
-                         abs($0.value - area.size.height / 2) < abs($1.value - area.size.height / 2)
-                     }) else { return }
-                     if !aligned {
-                         guard nearest.key == initial else { return }
-                         aligned = true
-                     }
-                     visible(nearest.key)
-                 }
+                }
+                .accessibilityIdentifier("reader-scroll-viewport")
+                .onAppear {
+                    aligningTo = initial
+                    initialized = true
+                    reader.scrollTo(Int(initial), anchor: .center)
+                }
+                .onChange(of: jump) { value in
+                    if let value {
+                        aligningTo = value
+                        reader.scrollTo(Int(value), anchor: .center)
+                    }
+                }
+                .onPreferenceChange(VisibleComicRows.self) { rows in
+                    guard initialized, let page = Self.visibleRow(rows, in: area.frame(in: .global),
+                                                                  waitingFor: aligningTo) else { return }
+                    aligningTo = nil
+                    visible(page)
+                }
             }
         }
     }
