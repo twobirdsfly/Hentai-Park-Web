@@ -833,11 +833,11 @@ private enum LibraryDestination {
             steps[UIKeyCommand.inputDownArrow] = 1
         }
         target.advance = advance
-        target.update(steps.filter { canAdvance($0.value) })
+        target.steps = steps.filter { canAdvance($0.value) }
     }
 
     final class Target: UIView {
-        private var steps: [String: Int32] = [:]
+        var steps: [String: Int32] = [:]
         var advance: ((Int32) -> Void)?
         override var canBecomeFirstResponder: Bool { true }
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
@@ -848,18 +848,13 @@ private enum LibraryDestination {
             becomeFirstResponder()
         }
 
-        func update(_ next: [String: Int32]) {
-            guard steps != next else { return }
-            for command in keyCommands ?? [] {
-                if let input = command.input, steps[input] != nil, next[input] == nil { removeKeyCommand(command) }
-            }
-            for key in next.keys.sorted() where steps[key] == nil {
+        override var keyCommands: [UIKeyCommand]? {
+            steps.keys.sorted().map { key in
                 let command = UIKeyCommand(input: key, modifierFlags: [], action: #selector(turn(_:)))
                 command.wantsPriorityOverSystemBehavior = true
                 command.allowsAutomaticMirroring = false
-                addKeyCommand(command)
+                return command
             }
-            steps = next
         }
 
         @objc private func turn(_ command: UIKeyCommand) {
