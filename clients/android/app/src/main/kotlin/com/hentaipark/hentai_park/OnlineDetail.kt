@@ -1,0 +1,605 @@
+package com.hentaipark.hentai_park
+
+import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected as semanticsSelected
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
+import uniffi.park_ffi.*
+import java.io.IOException
+import kotlin.math.roundToInt
+
+@Composable
+internal fun OnlinePicture(images:SourceImages?,url:String,title:String,prefs:ReaderPreferences,cover:Boolean=false,sourceBlurred:Boolean=false,
+                          modifier:Modifier=Modifier,expanded:Boolean=false,onZoom:(Boolean)->Unit={},onStep:(Int)->Unit={},thumb:JSONObject?=null,
+                          failureContent:(@Composable ()->Unit)?=null) {
+    var attempt by remember(url){mutableIntStateOf(0)}
+    var image by remember(images,url){mutableStateOf<Bitmap?>(null)}
+    var failed by remember(images,url){mutableStateOf(false)}
+    LaunchedEffect(images,url,thumb,attempt){
+        val loader=images ?: return@LaunchedEffect
+        val request=Request()
+        val watcher=launch(start=CoroutineStart.UNDISPATCHED){try{awaitCancellation()}finally{request.cancel()}}
+        try {
+            failed=false
+            image=withContext(Dispatchers.IO){
+                loader.load(url,request).use { asset ->
+                    readPreviewBitmap(asset.path(),thumb) ?: run {asset.invalidate();throw IOException()}
+                }
+            }
+        } catch(e:CancellationException){throw e}
+        catch(_:Exception){failed=true}
+        finally {withContext(NonCancellable){watcher.cancelAndJoin();request.close()}}
+    }
+    Box(modifier,contentAlignment=androidx.compose.ui.Alignment.Center){
+        val bitmap=image
+        when {
+            failed && failureContent!=null -> failureContent()
+            failed->TextButton(onClick={attempt++}){Text(prefs.tr("重试"))}
+            bitmap==null->CircularProgressIndicator(Modifier.size(24.dp))
+            cover->CoverPicture(bitmap,title,when { prefs.blurCovers->14.dp; sourceBlurred->6.dp; else->0.dp })
+            else->ArticleBitmap(bitmap,title,expanded,onZoom,onStep,8f)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class,ExperimentalMaterial3Api::class)
+@Composable
+internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:JSONObject?,metadata:Boolean,site:JSONObject,images:SourceImages?,prefs:ReaderPreferences,catalog:List<JSONObject>,initialEpisode:String?=null,metadataContext:JSONObject?=null,openSite:()->Unit,openRelated:(JSONObject)->Unit) {
+    if (!metadata && site.optString("type") == "tavern" && site.optJSONObject("capabilities")?.optBoolean("tavernAsset") == true) {
+        key(source, id) { TavernSourceDetail(store, source, id, preview, images, prefs) }
+        return
+    }
+    val context=LocalContext.current
+    val siteReader = rememberSiteReader(prefs)
+    val subscriptionRead = LocalSubscriptionRead.current
+    var detail by remember {mutableStateOf<JSONObject?>(null)}
+    var summary by remember {mutableStateOf<JSONObject?>(null)}
+    var error by remember {mutableStateOf<String?>(null)}
+    var attempt by remember {mutableIntStateOf(0)}
+    var selected by rememberSaveable {mutableStateOf<Int?>(null)}
+    var favorite by remember {mutableStateOf(false)}
+    var watching by rememberSaveable {mutableStateOf(initialEpisode)}
+    var previewPage by rememberSaveable(source,id) { mutableStateOf<Int?>(null) }
+    var volume by rememberSaveable {mutableFloatStateOf(1f)}
+    var showExtras by rememberSaveable { mutableStateOf(false) }
+    var commentsPage by rememberSaveable(source,id) { mutableStateOf(false) }
+    var showBlocked by rememberSaveable { mutableStateOf(false) }
+    val scope=rememberCoroutineScope()
+    LaunchedEffect(source,id,attempt){
+        error=null
+        try {
+            val seed=preview ?: if(metadata) null else withContext(Dispatchers.IO){store.storedWork(source,id)?.let(::JSONObject)}
+            val args=JSONArray().put(id)
+            if (metadata && metadataContext!=null) args.put(metadataContext)
+            if (!metadata && seed!=null) args.put(seed)
+            val event = subscriptionRead?.takeIf { !metadata && it.source == source && it.work == id }
+            val json=event?.detail ?: if(event?.post == true) {
+                val target = withContext(Dispatchers.IO) { store.subscriptionPostTarget(event.key, source) }
+                if (target == null) {
+                    error="内容不存在或已被删除"
+                    return@LaunchedEffect
+                }
+                val found = readSubscriptionPost(siteReader,context,prefs.proxy,source,target,id)
+                if (found == null) {
+                    error="内容不存在或已被删除"
+                    return@LaunchedEffect
+                }
+                found
+            } else if(!metadata && preview?.optString("presentation")=="post" && preview.has("downloadScope")) {
+                preview.postDetail(preview.getJSONObject("downloadScope"))
+            } else JSONObject(siteReader.read(context,prefs.proxy){s,r->s.browse(source,if(metadata) BrowseMethod.METADATA_DETAIL else BrowseMethod.DETAIL,args.toString(),r)})
+            require(json.optString("id",id)==id && json.optString("title").isNotBlank())
+            if(!metadata){
+                val item=JSONObject().put("id",id)
+                for(k in listOf("title","cover","coverImages","coverAspect","coverBlurred","uploaded","tags","tagGroups","authors","author","uploader","subtitle","mediaKind","contentDomain","singleChapterId","voiceNodeType","workCode","editions")){
+                    val value=json.opt(k)?.takeUnless {it==JSONObject.NULL || it==""} ?: seed?.opt(k)
+                    if(value!=null && value!=JSONObject.NULL)item.put(k,value)
+                }
+                if(!item.has("mediaKind"))item.put("mediaKind",site.getString("type"))
+                if(!item.has("contentDomain"))item.put("contentDomain",site.getString("category"))
+                favorite=withContext(Dispatchers.IO){if(prefs.incognito)store.isFavorite(source,id) else store.saveWorkSummary(source,item.toString(),null)}
+                summary=item
+            }
+            if (!metadata && subscriptionRead?.source == source && subscriptionRead.work == id) {
+                val chapter = subscriptionRead.chapter
+                val found = chapter == null || json.optJSONArray("chapters").objects().any { it.optString("id") == chapter } ||
+                    json.optString("singleChapterId") == chapter
+                if (found) withContext(Dispatchers.IO) { store.readSubscriptionEvent(subscriptionRead.key) }
+            }
+            detail=json
+        } catch(e:CancellationException){throw e}
+        catch(e:Exception){error=sourceMessage(e)}
+    }
+    error?.let {SourceReadFailure(source,it,prefs){attempt++};return}
+    val item=detail ?: run {CircularProgressIndicator();return}
+    val title=item.optString("title")
+    val blockedReason = remember(source, id, item, prefs.filterJson) {
+        if (metadata || !prefs.hasBlockRules) null else prefs.contentFilter().use {
+            it.workMatch(source, id, title, item.filterTags(), item.filterAuthors())
+        }
+    }
+    var revealed by rememberSaveable(source, id, blockedReason) { mutableStateOf(false) }
+    fun reveal(value: Boolean) {
+        revealed = value
+        showBlocked = value
+        android.widget.Toast.makeText(context,prefs.tr(if(value) "已显示屏蔽内容" else "已隐藏屏蔽内容"),android.widget.Toast.LENGTH_SHORT).show()
+    }
+    val visibilityAction: @Composable () -> Unit = {
+        IconButton(onClick={ reveal(!revealed) }) {
+            Icon(androidx.compose.ui.res.painterResource(if(revealed) R.drawable.visibility else R.drawable.visibility_off),
+                prefs.tr(if(revealed) "隐藏已屏蔽内容" else "显示已屏蔽内容"))
+        }
+    }
+    if (blockedReason != null && !revealed) {
+        DetailBarActions { visibilityAction() }
+        Column(Modifier.padding(16.dp)) {
+            Text(prefs.tr("已屏蔽作品"), style = MaterialTheme.typography.headlineSmall)
+            Text(prefs.tr("包含已屏蔽的内容：{tags}", mapOf("tags" to prefs.tr(blockedReason))))
+            TextButton(onClick = { reveal(true) }) { Text(prefs.tr("显示已屏蔽内容")) }
+        }
+        return
+    }
+    val capabilities = site.optJSONObject("capabilities")
+    val hasResources = !metadata && site.optString("category") == "game" &&
+        capabilities?.optBoolean("gameResources") == true && capabilities.optBoolean("resolveGameResource")
+    var viewingResources by rememberSaveable(source, id) { mutableStateOf(false) }
+    if (hasResources && viewingResources) {
+        ModalBottomSheet(onDismissRequest={viewingResources=false},sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true)) {
+            Column(Modifier.fillMaxWidth().fillMaxHeight(.85f).verticalScroll(rememberScrollState()).padding(16.dp)) {
+                GameResources(store,source,site.optString("name",source),id,title,prefs)
+            }
+        }
+    }
+    val isGame=!metadata && site.optString("category")=="onlineGame" && site.optJSONObject("capabilities")?.optBoolean("onlineGame")==true
+    var playingGame by rememberSaveable{mutableStateOf(false)}
+    if(isGame && playingGame){
+        BackHandler{playingGame=false}
+        GameScreen(source,id,prefs){playingGame=false};return
+    }
+    var voice by rememberSaveable {mutableStateOf(initialEpisode!=null)}
+    val isVoice=!metadata && site.optString("type")=="voice"
+    if(isVoice && voice){
+        VoiceDirectory(store,prefs,source,id,item,initialEpisode){voice=false}
+        return
+    }
+    val live=!metadata && site.optString("category")=="live"
+    var playingLive by rememberSaveable {mutableStateOf(false)}
+    if(live && playingLive){
+        BackHandler{playingLive=false}
+        LivePlayer(source,id,title,site,prefs)
+        return
+    }
+    val isVideo=!live && !metadata && site.optString("type")=="video"
+    val isComic=!metadata && site.optString("type")=="comic" && capabilities?.optBoolean("chapter")==true
+    val isNovel=!metadata && site.optString("type")=="novel" && capabilities?.optBoolean("textChapter")==true
+    val episodes=remember(item,isVideo,isComic,isNovel) {
+        val directory=item.optJSONArray("chapters")
+        if(!isVideo && !isComic && !isNovel) emptyList()
+        else if(directory==null || isVideo && directory.length()==0)listOf(OfflineChapter(item.optString("singleChapterId").ifBlank{"_"},title))
+        else directory.objects().mapNotNull { row ->
+            row.optString("id").takeIf{it.isNotBlank()}?.let{OfflineChapter(it,row.optString("title").ifBlank{title})}
+        }
+    }
+    val work=remember(item,favorite,episodes){LibraryWork(false,false,null,null,null,site.getString("type"),source,id,title,emptyList(),favorite,null,null,0L,episodes,site.optString("category"),item.optString("mediaKind").ifBlank { null })}
+    var migrating by rememberSaveable(source,id) { mutableStateOf(false) }
+    if (migrating) {
+        FavoriteMigration(store,prefs,listOf(work),onMigrated={attempt++}) { migrating=false }
+        return
+    }
+    val activeEpisode=episodes.find{it.id==watching}
+    if(activeEpisode!=null) {
+        UseReaderToolbar()
+        if (isComic || isNovel) {
+            BackHandler { watching = null; previewPage=null }
+            if (isNovel) key(activeEpisode.id) { NovelReader(store, work, activeEpisode, prefs) { watching = null } }
+            else ChapterReader(store, work, activeEpisode, prefs, { watching=null;previewPage=null },
+                previewPage, { previewPage=null }) { watching=it }
+        } else if(site.optString("category")=="aiDrama") {
+            val clips=remember(episodes,summary){episodes.map{ MovieClip(id,it.id,it.title,summary ?: item) }}
+            VerticalMovies(store,source,clips,episodes.indexOf(activeEpisode),true,prefs,{},{watching=null})
+        }else key(activeEpisode.id){VideoReader(store,work,activeEpisode,prefs,volume,{volume=it},{watching=it},{watching=null})}
+        return
+    }
+    val blocks=remember(item) {
+        if(metadata) item.optJSONArray("images")?.let { list ->
+            List(list.length()){i->JSONObject().put("type","image").put("url",list.optJSONObject(i)?.optString("url") ?: list.optString(i)) }
+        }.orEmpty() else item.optJSONArray("blocks").objects()
+    }
+    val media=remember(blocks){blocks.filter {it.optString("type") in setOf("image","video")}}
+    val index=selected
+    BackHandler(index!=null){selected=null}
+    if(index!=null && media.isNotEmpty()){
+        val pager=rememberPagerState(initialPage=index.coerceIn(media.indices)){media.size}
+        var zoom by remember(pager.currentPage){mutableStateOf(false)}
+        LaunchedEffect(pager.currentPage){selected=pager.currentPage}
+        Text("$title  ${pager.currentPage+1}/${media.size}",Modifier.padding(horizontal=16.dp),style=MaterialTheme.typography.titleMedium)
+        HorizontalPager(pager,Modifier.fillMaxSize(),userScrollEnabled=!zoom){page->
+            val block=media[page]
+            if(block.optString("type")=="image")
+                OnlinePicture(images,block.getString("url"),title,prefs,modifier=Modifier.fillMaxSize(),expanded=true,onZoom={if(pager.currentPage==page)zoom=it},
+                    onStep={step->(page+step).takeIf{it in media.indices}?.let{scope.launch{pager.animateScrollToPage(it)}}})
+            else if(page==pager.settledPage) ArticleVideo(source,id,block.getString("id"),prefs)
+        }
+        return
+    }
+    var historyAttempt by remember(source,id){mutableIntStateOf(0)}
+    val lastChapter by produceState<Result<DetailResume?>?>(null,source,id,episodes,historyAttempt) {
+        if(episodes.isNotEmpty()) value=try { Result.success(withContext(Dispatchers.IO){store.detailResume(source,id)}) }
+        catch(e:CancellationException){throw e} catch(e:Exception){Result.failure(e)}
+    }
+    val list=androidx.compose.foundation.lazy.rememberLazyListState()
+    var translationOverride by rememberSaveable(source,id) { mutableStateOf(PageTranslation.Default) }
+    val translating = translationOverride.enabled(prefs)
+    val canReadRelated = !metadata && capabilities?.optBoolean("related") == true
+    val canReadComments = !metadata && capabilities?.optBoolean("comments") == true &&
+        (if (item.has("commentsAvailable")) item.opt("commentsAvailable") else preview?.opt("commentsAvailable")) != false
+    var destination by rememberSaveable(source,id) { mutableStateOf<String?>(null) }
+    val navigate: (JSONObject) -> Unit = { destination = it.toString() }
+    val route = destination
+    val showDestination: @Composable (String) -> Unit = { target ->
+        BackHandler { destination = null }
+        key(target) { DetailDestination(store,prefs,source,site,catalog,JSONObject(target)) { destination=null } }
+    }
+    if (commentsPage) {
+        val pages = remember(source,id) { mutableStateListOf(CommentPage(null,item.optJSONArray("comments").objects())) }
+        val commentState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+        BackHandler { commentsPage=false }
+        if (route != null) showDestination(route)
+        else DetailComments(source,id,item,site,siteReader,pages,commentState,prefs,images) { url ->
+            navigate(JSONObject().put("type","link").put("url",url))
+        }
+        return
+    }
+    if (route != null) { showDestination(route); return }
+    val directory = item.optJSONArray("chapters")
+    val book = DownloadBook(source,id,title,site.getString("type"),site.optString("category"),
+        summary?.optString("cover")?.takeIf(String::isNotBlank),episodes.firstOrNull()?.id.takeIf { directory.objects().isEmpty() })
+    var reversed by rememberSaveable(source,id) {mutableStateOf(false)}
+    var selection by rememberSaveable(source,id) { mutableStateOf(arrayListOf<String>()) }
+    var readAttempt by remember { mutableIntStateOf(0) }
+    val readIds by produceState<Result<Set<String>>?>(null,source,id,readAttempt,watching) {
+        if(episodes.isNotEmpty()) value=try { Result.success(withContext(Dispatchers.IO){store.readChapterIds(source,id).toSet()}) }
+        catch(e:CancellationException){throw e} catch(e:Exception){Result.failure(e)}
+    }
+    var updating by remember { mutableStateOf(false) }
+    var writeFailed by remember { mutableStateOf(false) }
+    fun clearSelection(){selection=arrayListOf();writeFailed=false}
+    fun toggle(chapter:String){selection=ArrayList(if(chapter in selection) selection-chapter else selection+chapter)}
+    fun mark(chapters: List<OfflineChapter>,read:Boolean){
+        if (prefs.incognito) { clearSelection();return }
+        updating=true
+        scope.launch {
+            try { withContext(Dispatchers.IO){store.markChaptersRead(source,id,chapters,read)};readAttempt++;clearSelection() }
+            catch(e:CancellationException){throw e} catch(e:Exception){writeFailed=true} finally{updating=false}
+        }
+    }
+    BackHandler(selection.isNotEmpty()) {if(!updating)clearSelection()}
+    var subscribing by remember(source,id) { mutableStateOf(false) }
+    val canSubscribe = !metadata && directory.objects().isNotEmpty() &&
+        site.optJSONObject("updateSubscriptions")?.optJSONArray("dimensions").objects().any { it.optString("key")=="work" }
+    DetailBarActions {
+        if (!metadata) visibilityAction()
+        if (canSubscribe) IconButton(enabled=!subscribing,onClick={
+            subscribing=true
+            scope.launch {
+                val message=try {
+                    val added=sourceCall(context,prefs.proxy){s,r->s.saveSubscription(store,null,source,"work",id,title,r)}
+                    scheduleSubscriptionCheck(context)
+                    if(added) "已添加更新订阅" else "该订阅目标已存在"
+                } catch(e:CancellationException){throw e}
+                catch(_:Exception){"订阅保存失败，请重试"}
+                finally{subscribing=false}
+                android.widget.Toast.makeText(context,prefs.tr(message),android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }) {
+            Icon(androidx.compose.ui.res.painterResource(R.drawable.subscription_alert),prefs.tr("订阅作品更新"))
+        }
+        PageTranslationAction(prefs,translationOverride,true) { translationOverride=it }
+    }
+    val phoneLayout = androidx.compose.ui.platform.LocalConfiguration.current.smallestScreenWidthDp < 600
+    LazyColumn(state=list,contentPadding=PaddingValues(start=16.dp,end=16.dp,top=if(phoneLayout) 12.dp else 16.dp,bottom=16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        item { DetailOverview(item,preview,site,images,prefs,translating,openSite) {
+        if (hasResources) {
+            Button(onClick = {
+                val resources=list.layoutInfo.visibleItemsInfo.firstOrNull { it.key=="game-resources" }
+                if(resources!=null) scope.launch { list.animateScrollToItem(resources.index) } else viewingResources=true
+            }) { Text(prefs.tr("查看游戏资源")) }
+        }
+        if(isGame)Button(onClick={playingGame=true}){Text(prefs.tr("开始游戏"))}
+        Row(Modifier.widthIn(max=560.dp).fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp),
+            verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+            if(episodes.isNotEmpty()) {
+                val resume=episodes.find{it.id==lastChapter?.getOrNull()?.chapterId}
+                val saved=lastChapter?.getOrNull()
+                val label=when {
+                    isVideo -> prefs.tr(if ((saved?.position ?: 0) > 5) "继续播放" else "立即播放")
+                    saved == null || saved.pageCount <= 0 || (saved.chapterId != null && resume == null) -> prefs.tr("开始阅读")
+                    isNovel -> {
+                        val percent=(100.0*saved.page/(saved.pageCount-1).coerceAtLeast(1)).coerceIn(0.0,100.0).roundToInt()
+                        prefs.tr("继续阅读 · {percent}%",mapOf("percent" to percent.toString()))
+                    }
+                    else -> prefs.tr("继续 {chapter}{page}/{total}",mapOf(
+                        "chapter" to saved.chapterTitle?.takeIf { directory != null }?.let { "$it · " }.orEmpty(),
+                        "page" to (saved.page.coerceIn(0,saved.pageCount-1)+1).toString(),"total" to saved.pageCount.toString()))
+                }
+                Button(modifier=Modifier.weight(1f).heightIn(min=48.dp),contentPadding=if(phoneLayout) PaddingValues(horizontal=24.dp) else ButtonDefaults.ContentPadding,enabled=lastChapter?.isSuccess==true,onClick={watching=(resume ?: episodes.first()).id}) {
+                    Icon(androidx.compose.ui.res.painterResource(if(isVideo) R.drawable.play_action else R.drawable.read_action),null,Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(label,maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                }
+            }
+            if(!metadata){
+                summary?.let { snapshot ->
+                    WorkFavoriteAction(store,prefs,source,id,snapshot,favorite,catalog,{favorite=it},navigate) { enabled,toggle ->
+                        DetailIconButton(enabled=enabled,onClick=toggle) {
+                            Icon(androidx.compose.ui.res.painterResource(if(favorite) R.drawable.favorites_selected else R.drawable.nav_favorites),
+                                prefs.tr(if(favorite) "取消应用内收藏" else "应用内收藏"))
+                        }
+                    }
+                }
+                if (episodes.isNotEmpty() && (isComic || isNovel || isVideo && capabilities?.optBoolean("videos") == true)) {
+                    DetailDownload(store,book,episodes,prefs)
+                }
+                DetailMoreActions(source,id,item,prefs,favorite,capabilities?.optBoolean("interaction")==true,
+                    search={keyword->navigate(JSONObject().put("type","allSites").put("keyword",keyword))},migrate={migrating=true})
+            }
+        }
+        if(lastChapter?.isFailure==true)Failure("加载失败",prefs::tr){historyAttempt++}
+        if(live)Row{
+            TextButton(onClick={playingLive=true}){Text(prefs.tr("播放"))}
+            CaptureButton(source,id,title,prefs)
+        }
+        if(isVoice)TextButton(onClick={voice=true}){Text(prefs.tr(if(item.optJSONObject("voiceRoot")?.optString("type")=="directory")"打开目录" else "播放"))}
+        if(canReadComments) FilledTonalButton(onClick={commentsPage=true},modifier=if(phoneLayout) Modifier.fillMaxWidth().heightIn(min=48.dp) else Modifier.fillMaxWidth(),
+            contentPadding=if(phoneLayout) PaddingValues(horizontal=16.dp) else ButtonDefaults.ContentPadding) {
+            Text(prefs.tr("评论"))
+        }
+        if(!metadata) DetailVersions(item,site,prefs,openRelated,navigate)
+        val description=item.optString("description")
+        if(description.isNotBlank()) {
+            var expanded by rememberSaveable(source,id) { mutableStateOf(false) }
+            var clipped by remember(description,translating) { mutableStateOf(false) }
+            androidx.compose.foundation.text.selection.SelectionContainer {
+                RemoteText(description,translating,prefs,maxLines=if(expanded)Int.MAX_VALUE else 4) { if(!expanded)clipped=it }
+            }
+            if(expanded || clipped)TextButton(modifier=Modifier.fillMaxWidth(),onClick={expanded=!expanded}) {
+                Text(prefs.tr(if(expanded)"收起简介" else "展开简介"))
+            }
+        }
+        } }
+        if (!metadata) item {
+            DetailTags(store, source, site, item, prefs, translationOverride.pageOverride, navigate)
+        }
+        val translated = item.optString("translatedTitle").ifBlank { item.optString("translation") }
+        if (translated.isNotBlank()) item {
+            TextButton(onClick = { showExtras = !showExtras }) {
+                Text(prefs.tr(if (showExtras) "收起扩展信息" else "显示扩展信息"))
+            }
+            if (showExtras) Text(translated)
+        }
+        if (!metadata && item.optJSONArray("blockedBlocks")?.length()?.let { it > 0 } == true) item {
+            TextButton(onClick = { showBlocked = !showBlocked }) {
+                Text(prefs.tr(if (showBlocked) "隐藏被过滤内容" else "显示被过滤内容"))
+            }
+            if (showBlocked) {
+                Column {
+                    item.optJSONArray("blockedBlocks")!!.objects().forEach { block ->
+                        Text(block.optString("text").ifBlank { block.optString("title") })
+                    }
+                }
+            }
+        }
+        if(directory.objects().isNotEmpty() && episodes.isNotEmpty()) {
+            item {
+                val ids=readIds?.getOrNull().orEmpty()
+                val chosen=episodes.filter{it.id in selection}
+                FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    if(selection.isEmpty()) {
+                        val unread=episodes.count{it.id !in ids}
+                        val suffix=if(unread>0)prefs.tr("（未读 {count}）",mapOf("count" to unread.toString())) else ""
+                        Text(if(isVideo)prefs.tr("选集 · {count}",mapOf("count" to episodes.size.toString()))
+                             else prefs.tr("章节 · {count}{unread}",mapOf("count" to episodes.size.toString(),"unread" to suffix)))
+                        TextButton(onClick={reversed=!reversed}){Text(prefs.tr(if(reversed)"倒序" else "正序"))}
+                    } else {
+                        Text(prefs.tr("已选 {count}",mapOf("count" to chosen.size.toString())))
+                        TextButton(enabled=!updating,onClick=::clearSelection){Text(prefs.tr("取消选择"))}
+                        TextButton(enabled=!updating,onClick={selection=ArrayList(episodes.map{it.id})}){Text(prefs.tr("全选"))}
+                        WorkDownload(store,book,chosen,prefs,selectedOnly=true,onQueued=::clearSelection)
+                        if(!isVideo) {
+                            for(read in listOf(true,false)) TextButton(enabled=!updating,onClick={mark(chosen,read)}) {
+                                Text(prefs.tr(if(read)"标为已读" else "标为未读"))
+                            }
+                            if(chosen.size==1) TextButton(enabled=!updating,onClick={mark(episodes.takeWhile{it.id!=chosen.first().id},true)}) {
+                                Text(prefs.tr("之前的章节标为已读"))
+                            }
+                        }
+                    }
+                }
+                if(readIds?.isFailure==true) Failure("加载失败",prefs::tr){readAttempt++}
+                if(writeFailed) Text(prefs.tr("保存失败，请重试"))
+            }
+            itemsIndexed(if(reversed)episodes.asReversed() else episodes,key={_,ep->"chapter:"+ep.id}){_,ep->
+                val chosen=ep.id in selection
+                androidx.compose.material3.Surface(color=if(chosen) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface) {
+                    Row(Modifier.fillMaxWidth().combinedClickable(enabled=!updating,onLongClick={toggle(ep.id)},onClick={
+                        if(selection.isEmpty())watching=ep.id else toggle(ep.id)
+                    }).semantics { semanticsSelected=chosen }.heightIn(min=48.dp).padding(horizontal=12.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                        Text(ep.title,Modifier.weight(1f))
+                        if(ep.id==lastChapter?.getOrNull()?.chapterId)Text(prefs.tr("上次看到这里"))
+                        if(ep.id in readIds?.getOrNull().orEmpty())Text(prefs.tr("已读"))
+                    }
+                }
+            }
+        }
+        if(isComic && (item.optJSONArray("thumbnails").objects().isNotEmpty() || capabilities?.optBoolean("thumbnails")==true)) item {
+            DetailPreviews(source,id,item,capabilities?.optBoolean("thumbnails")==true,images,prefs,siteReader,
+                enabled=lastChapter?.isSuccess==true && episodes.isNotEmpty()) { index ->
+                previewPage=index
+                watching=(episodes.find{it.id==lastChapter?.getOrNull()?.chapterId} ?: episodes.first()).id
+            }
+        }
+        itemsIndexed(blocks){_,block->
+            when(block.optString("type")){
+                "text"->androidx.compose.foundation.text.selection.SelectionContainer { RemoteText(block.optString("text"),translating,prefs) }
+                "image","video"->{
+                    val i=media.indexOf(block)
+                    Column(Modifier.fillMaxWidth().clickable { selected=i }) {
+                        val image=block.optString(if(block.optString("type")=="image")"url" else "preview")
+                        if(image.isNotEmpty()) OnlinePicture(images,image,title,prefs,modifier=Modifier.fillMaxWidth())
+                        if(block.optString("type")=="video")Text(prefs.tr("播放"))
+                    }
+                }
+            }
+        }
+        if(hasResources) item(key="game-resources") {
+            if(!viewingResources) GameResources(store,source,site.optString("name",source),id,title,prefs)
+        }
+        val series = item.optJSONArray("series").objects()
+        if (series.isNotEmpty()) item {
+            Text(prefs.tr("同系列"),style=MaterialTheme.typography.titleMedium)
+            for (row in series) RelatedWork(row,openRelated)
+        }
+        for (section in item.optJSONArray("relatedSections").objects()) {
+            val rows = section.optJSONArray("items").objects()
+            if (rows.isNotEmpty()) item {
+                Text(section.optString("title"), style = MaterialTheme.typography.titleMedium)
+                for (row in rows) RelatedWork(row, openRelated)
+            }
+        }
+        if (canReadRelated || item.optJSONArray("related").objects().isNotEmpty()) item {
+            DetailPageSection(source, id, item, BrowseMethod.RELATED, canReadRelated, siteReader, prefs) { row ->
+                RelatedWork(row, openRelated)
+            }
+        }
+        if (!metadata) item { DetailBlockActions(prefs, source, id, item) }
+    }
+}
+
+@Composable
+private fun RelatedWork(row: JSONObject, open: (JSONObject) -> Unit) {
+    val workId = row.optString("id")
+    if (workId.isNotBlank()) TextButton(onClick = { open(row) }) {
+        Text(row.optString("title").ifBlank { workId })
+    }
+}
+
+@Composable
+private fun DetailPageSection(
+    source: String, workId: String, detail: JSONObject, method: BrowseMethod, remote: Boolean,
+    reader: ManualSiteReader, prefs: ReaderPreferences, content: @Composable (JSONObject) -> Unit,
+) {
+    val context = LocalContext.current
+    val comments = method == BrowseMethod.COMMENTS
+    val initial = remember(detail, method) { detail.optJSONArray(if (comments) "comments" else "related").objects() }
+    var rows by remember(detail, method) { mutableStateOf(initial) }
+    var page by remember { mutableIntStateOf(1) }
+    var cursor by remember { mutableStateOf<String?>(null) }
+    var attempt by remember { mutableIntStateOf(0) }
+    var more by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(remote) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(source, workId, method, page, attempt, remote) {
+        if (!remote) return@LaunchedEffect
+        busy = true
+        failure = null
+        try {
+            val options = JSONObject().put("page", page).put("cursor", cursor)
+            if (comments) {
+                options.put("sort", "default").put("context", JSONObject().put("url", detail.opt("url")))
+            }
+            val args = JSONArray().put(workId).put(options).toString()
+            val result = JSONObject(reader.read(context, prefs.proxy) { service, request ->
+                service.browse(source, method, args, request)
+            })
+            val incoming = result.getJSONArray("items").objects()
+            val retained = if (result.optBoolean("reset")) emptyList() else rows
+            rows = (retained + incoming).distinctBy { it.getString("id") }
+            cursor = result.opt("cursor") as? String
+            more = result.optBoolean("hasNext")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failure = sourceMessage(e)
+        } finally {
+            busy = false
+        }
+    }
+    if (rows.isEmpty() && !remote) return
+    Text(prefs.tr(if (comments) "评论" else "相关作品"), style = MaterialTheme.typography.titleMedium)
+    for (row in rows) content(row)
+    val reason = failure
+    when {
+        busy -> CircularProgressIndicator(Modifier.size(24.dp))
+        reason != null -> SourceReadFailure(source, reason, prefs) { attempt++ }
+        more -> TextButton(onClick = { busy = true; page++ }) { Text(prefs.tr("加载更多")) }
+        comments && rows.isEmpty() -> Text(prefs.tr("暂无评论"))
+    }
+}
+
+@Composable
+private fun ArticleVideo(source:String,work:String,episode:String,prefs:ReaderPreferences) {
+    val context=LocalContext.current
+    val lifecycle=LocalLifecycleOwner.current.lifecycle
+    val player=remember{ExoPlayer.Builder(context).build()}
+    var failed by remember{mutableStateOf(false)}
+    var retry by remember{mutableIntStateOf(0)}
+    DisposableEffect(player,lifecycle){
+        val observer=LifecycleEventObserver{_,event->if(event==Lifecycle.Event.ON_PAUSE)player.pause()}
+        val listener=object:Player.Listener{override fun onPlayerError(error:PlaybackException){failed=true}}
+        player.addListener(listener);lifecycle.addObserver(observer)
+        onDispose{lifecycle.removeObserver(observer);player.removeListener(listener);player.release()}
+    }
+    LaunchedEffect(source,work,episode,retry){
+        val request=Request()
+        val watcher=launch(start=CoroutineStart.UNDISPATCHED){try{awaitCancellation()}finally{request.cancel()}}
+        var session:PlaybackSession?=null
+        try{
+            failed=false
+            val local=withContext(Dispatchers.IO){
+                AndroidSources.get(context,prefs.proxy).videoLines(source,work,episode,request).use{lines->
+                    val options=lines.options();require(options.isNotEmpty())
+                    session=lines.play(options.indexOfFirst{it.preferred}.coerceAtLeast(0),request)
+                    requireNotNull(session).localUrl()
+                }
+            }
+            player.setMediaItem(MediaItem.fromUri(local));player.prepare()
+            player.playWhenReady=lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            awaitCancellation()
+        }catch(e:CancellationException){throw e}
+        catch(_:Exception){failed=true}
+        finally{withContext(NonCancellable){watcher.cancelAndJoin();session?.revoke();session?.close();request.close()}}
+    }
+    if(failed)Failure("媒体播放失败",prefs::tr){retry++}
+    else AndroidView(factory={PlayerView(it).apply{this.player=player}},modifier=Modifier.fillMaxSize())
+}
