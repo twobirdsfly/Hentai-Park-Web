@@ -453,8 +453,7 @@ private enum LibraryDestination {
     @State private var retry = 0
     @Binding var destination: LibraryDestination?
     @State private var expandedDownloads = Set<LibraryWorkID>()
-    @State private var historyScope: HistoryShelf.Scope = .all
-    @State private var showingHistory = false
+    @State private var presentedHistory: HistoryShelf.Scope?
     @State private var showingComicExports = false
     private let labels = librarySections
     private let symbols = ["safari", "heart", "arrow.down.circle", "person.crop.circle"]
@@ -501,9 +500,9 @@ private enum LibraryDestination {
             } else { compact }
         }
         .environmentObject(siteDisplayOrder)
-        .sheet(isPresented: $showingHistory) {
+        .sheet(item: $presentedHistory) { scope in
             if let session = model.session {
-                HistoryShelf(session: session, locale: access.locale, incognito: access.privacy?.incognito == true, tr: access.tr, scope: historyScope)
+                HistoryShelf(session: session, locale: access.locale, incognito: access.privacy?.incognito == true, tr: access.tr, scope: scope)
             }
         }
         .sheet(isPresented: $showingComicExports) {
@@ -630,7 +629,7 @@ private enum LibraryDestination {
                     Button(access.tr("重试")) { downloads.refresh(); retry += 1 }
                 }
                 if index == 0 {
-                    Button(access.tr("浏览历史")) { historyScope = .all; showingHistory = true }
+                    Button(access.tr("浏览历史")) { presentedHistory = .all }
                     Button(access.tr("搜索")) { destination = .search }
                     Button(access.tr("排行榜")) { destination = .rankings }
                     Button(access.tr("全部站点")) { destination = .sites }
@@ -738,7 +737,7 @@ private enum LibraryDestination {
                 if index == 0, let session = model.session, let library = InstalledSources.library {
                     HomeSiteGroups(session: session, library: library, interests: access.privacy?.homeCategories ?? [],
                         locale: access.locale, incognito: access.privacy?.incognito == true, revision: homeRefresh, tr: access.tr,
-                        history: { historyScope = .domain($0); showingHistory = true }, search: { destination = .domainSearch($0) },
+                        history: { presentedHistory = .domain($0) }, search: { destination = .domainSearch($0) },
                         references: { destination = .references($0, $1) },
                         capabilities: { interactionSources = Set($0.filter(\.interaction).map(\.key)) }) { destination = .site($0) }
                 }
@@ -888,6 +887,7 @@ private enum LibraryDestination {
 
     @State private var appearance: ComicAppearance?
     @State private var showAppearance = false
+    @State private var orientationBeforeAppearance: String?
     @State private var controlsVisible = true
     @StateObject private var display = ReaderDisplayActivity()
     #if os(iOS)
@@ -932,7 +932,12 @@ private enum LibraryDestination {
 
     private var modeMenu: some View {
         Menu(tr("阅读设置")) {
-            if appearance != nil { Button(tr("外观")) { showAppearance = true } }
+            if let appearance {
+                Button(tr("外观")) {
+                    orientationBeforeAppearance = appearance.orientation
+                    showAppearance = true
+                }
+            }
             if let settings = readingSettings {
                 Picker(tr("阅读模式（仅本作）"), selection: Binding(
                     get: { settings.effective },
@@ -1001,10 +1006,13 @@ private enum LibraryDestination {
                                 .contentShape(Rectangle()).contextMenu { originalButton(page) }
                             }
                         } else {
-                            ReaderArtwork(image: halfImage(image, spread?.half), appearance: appearance)
-                                .id(current)
-                                .frame(width: area.size.width, height: area.size.height)
-                                .contentShape(Rectangle()).contextMenu { originalButton(current) }
+                            ZStack {
+                                ReaderArtwork(image: halfImage(image, spread?.half), appearance: appearance)
+                                    .id(current)
+                                    .transition(.opacity)
+                            }
+                            .frame(width: area.size.width, height: area.size.height)
+                            .contentShape(Rectangle()).contextMenu { originalButton(current) }
                         }
                     }.environment(\.layoutDirection, .leftToRight)
                     .accessibilityElement(children: .contain)
@@ -1063,7 +1071,7 @@ private enum LibraryDestination {
                                    canAdvance: canAdvance, advance: { advance($0) })
             }
         }
-        .background(ReaderSceneOrientation(preference: obscured ? "auto" : appearance?.orientation ?? "auto") { orientationDenied = $0 })
+        .background(ReaderSceneOrientation(preference: obscured ? "auto" : orientationBeforeAppearance ?? appearance?.orientation ?? "auto") { orientationDenied = $0 })
         .overlay(alignment: .top) {
             if controlsVisible && orientationDenied {
                 Text(tr("当前窗口的方向由系统管理")).font(.caption).padding(6).background(.regularMaterial)
@@ -1104,7 +1112,7 @@ private enum LibraryDestination {
             } catch { if !Task.isCancelled { modeError = true } }
          }
          .onReceive(NotificationCenter.default.publisher(for: .parkReaderModeChanged)) { _ in settingsRevision += 1 }
-         .sheet(isPresented: $showAppearance) {
+         .sheet(isPresented: $showAppearance, onDismiss: { orientationBeforeAppearance = nil }) {
             if let appearance { ReaderAppearanceForm(original: appearance, vertical: readingSettings?.effective == .vertical, session: session, tr: tr) }
          }
          .sheet(item: $originalSelection) { selection in
@@ -1240,6 +1248,13 @@ private enum LibraryDestination {
     }
 }
 
+private struct ComicRowBounds: PreferenceKey {
+    static var defaultValue: [Int32: Anchor<CGRect>] { [:] }
+    static func reduce(value: inout [Int32: Anchor<CGRect>], nextValue: () -> [Int32: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+    }
+}
+
 private struct VisibleComicRows: PreferenceKey {
     static var defaultValue: [Int32: CGFloat] { [:] }
     static func reduce(value: inout [Int32: CGFloat], nextValue: () -> [Int32: CGFloat]) {
@@ -1287,12 +1302,16 @@ private struct VisibleComicRows: PreferenceKey {
                                 .contentShape(Rectangle()).contextMenu {
                                     Button(tr("第 {value0} 页").replacingOccurrences(of: "{value0}", with: String(n + 1))) { original(Int32(n)) }
                                 }
-                                .background(GeometryReader { row in
-                                    Color.clear.preference(key: VisibleComicRows.self,
-                                        value: [Int32(n): row.frame(in: .global).midY])
-                                })
+                                .anchorPreference(key: ComicRowBounds.self, value: .bounds) { [Int32(n): $0] }
                         }
                     }
+                }
+                .overlayPreferenceValue(ComicRowBounds.self) { anchors in
+                    GeometryReader { viewport in
+                        Color.clear.preference(key: VisibleComicRows.self, value: anchors.mapValues { viewport[$0].midY })
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
                 .accessibilityIdentifier("reader-scroll-viewport")
                 .onAppear {
@@ -1307,7 +1326,7 @@ private struct VisibleComicRows: PreferenceKey {
                     }
                 }
                 .onPreferenceChange(VisibleComicRows.self) { rows in
-                    guard initialized, let page = Self.visibleRow(rows, in: area.frame(in: .global),
+                    guard initialized, let page = Self.visibleRow(rows, in: CGRect(origin: .zero, size: area.size),
                                                                   waitingFor: aligningTo) else { return }
                     aligningTo = nil
                     visible(page)
@@ -1488,8 +1507,10 @@ private struct HomeRefresh: ViewModifier {
                                             NotificationCenter.default.post(name: .parkSiteOrderChanged, object: nil)
                                         }
                                     }
+                                    .accessibilityIdentifier("featured-site:" + site.key)
                                 }
                             }
+                            .accessibilityIdentifier("choose-featured-site:" + option.id)
                         }
                         ForEach(rows) { site in
                             VStack(alignment: .leading) {
@@ -1502,6 +1523,9 @@ private struct HomeRefresh: ViewModifier {
                                                     incognito: incognito, tr: tr, translation: translation, revision: feedRevision)
                                 }
                             }
+                            #if os(iOS)
+                            .buttonStyle(.borderless)
+                            #endif
                         }
                     } label: { Text(tr(option.label)) }
                 }

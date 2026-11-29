@@ -155,7 +155,10 @@ import SwiftUI
 }
 
 @MainActor struct HistoryShelf: View {
-    enum Scope: Hashable { case all, domain(String) }
+    enum Scope: Hashable, Identifiable {
+        case all, domain(String)
+        var id: Self { self }
+    }
     let session: ProgressSession
     let locale: String
     let incognito: Bool
@@ -256,7 +259,9 @@ import SwiftUI
                     }
                     Picker(tr("内容范围"), selection: $scope) {
                         Text(tr("全部")).tag(Scope.all)
-                        ForEach(appleCategoryOptions.filter { option in works.contains { domain($0) == option.id } }) { option in
+                        ForEach(appleCategoryOptions.filter { option in
+                            scope == .domain(option.id) || works.contains { domain($0) == option.id }
+                        }) { option in
                             Text(tr(option.label)).tag(Scope.domain(option.id))
                         }
                     }.pickerStyle(.menu).onChange(of: scope) { _ in source = nil; clearSelection() }

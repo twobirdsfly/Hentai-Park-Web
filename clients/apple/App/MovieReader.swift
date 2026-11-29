@@ -289,7 +289,9 @@ struct MovieReader: View {
   @State private var retry = 0
   @State private var line: MoviePlayback.Line?
   @State private var changing = false
+  #if os(iOS)
   @GestureState private var holdingMovie = false
+  #endif
   @State private var webReady = false
   @State private var webFailed = false
   @Environment(\.scenePhase) private var phase
@@ -345,6 +347,9 @@ struct MovieReader: View {
       } else if let player = playback.player {
         VideoPlayer(player: player)
           .accessibilityIdentifier("movie-player")
+          #if os(macOS)
+          .background(MovieMouseHold(enabled: phase == .active && !obscured, change: playback.holdSpeed))
+          #else
           .simultaneousGesture(LongPressGesture(minimumDuration: 0.45)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .updating($holdingMovie) { value, held, _ in
@@ -353,6 +358,7 @@ struct MovieReader: View {
           .onChange(of: holdingMovie) { held in
             playback.holdSpeed(held && phase == .active && !obscured)
           }
+          #endif
           .overlay(alignment: .topTrailing) {
             if playback.temporarySpeed {
               Text("2×").monospacedDigit().padding(6).background(.regularMaterial, in: Capsule())
@@ -430,3 +436,83 @@ struct MovieReader: View {
   }
 
 }
+
+#if os(macOS)
+@MainActor private struct MovieMouseHold: NSViewRepresentable {
+  let enabled: Bool
+  let change: (Bool) -> Void
+
+  func makeNSView(context: Context) -> Monitor { Monitor() }
+  func updateNSView(_ view: Monitor, context: Context) {
+    view.change = change
+    view.enabled = enabled
+    if !enabled { view.endHold() }
+  }
+  static func dismantleNSView(_ view: Monitor, coordinator: ()) { view.stop() }
+
+  final class Monitor: NSView {
+    var change: ((Bool) -> Void)?
+    var enabled = false
+    private var events: Any?
+    private var timer: Timer?
+    private var start: CGPoint?
+    private var held = false
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      stop()
+      guard let window else { return }
+      NotificationCenter.default.addObserver(self, selector: #selector(resigned(_:)), name: NSWindow.didResignKeyNotification, object: window)
+      events = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+        self?.handle(event)
+        return event
+      }
+    }
+
+    private func handle(_ event: NSEvent) {
+      if event.type == .leftMouseUp { endHold(); return }
+      guard enabled, let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil else { endHold(); return }
+      let point = convert(event.locationInWindow, from: nil)
+      guard visibleRect.contains(point) else { endHold(); return }
+      if event.type == .leftMouseDragged {
+        if let start, hypot(point.x - start.x, point.y - start.y) > 10 { endHold() }
+        return
+      }
+      endHold()
+      guard event.clickCount == 1, let content = window.contentView else { return }
+      var hit = content.hitTest(content.convert(event.locationInWindow, from: nil))
+      while let view = hit {
+        if view is NSControl { return }
+        hit = view.superview
+      }
+      start = point
+      let wait = Timer(timeInterval: 0.45, target: self, selector: #selector(beginHold(_:)), userInfo: nil, repeats: false)
+      timer = wait
+      RunLoop.main.add(wait, forMode: .common)
+    }
+
+    @objc private func beginHold(_ sender: Timer) {
+      guard sender === timer, start != nil, enabled, window?.isKeyWindow == true, NSEvent.pressedMouseButtons & 1 != 0 else { return }
+      held = true
+      change?(true)
+    }
+
+    @objc private func resigned(_ note: Notification) { endHold() }
+
+    func endHold() {
+      timer?.invalidate()
+      timer = nil
+      start = nil
+      if held { held = false; change?(false) }
+    }
+
+    func stop() {
+      endHold()
+      NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+      if let events { NSEvent.removeMonitor(events); self.events = nil }
+    }
+  }
+}
+#endif
