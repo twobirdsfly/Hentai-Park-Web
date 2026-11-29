@@ -10,6 +10,8 @@ mod dictionaries;
 pub use dictionaries::DictionaryIndex;
 mod host_video;
 pub use host_video::open_host_video;
+#[cfg(target_os = "windows")]
+pub use host_video::host_episode_lines;
 mod accounts;
 pub use accounts::SiteAccount;
 mod game;
@@ -30,7 +32,7 @@ mod manual_read;
 pub use manual_read::{BrowseResult, ManualRead};
 pub use discovery::{BrowseMethod, SitePreference, SourceImages};
 mod reverse;
-pub use reverse::{ReverseCandidates, ReverseQuery};
+pub use reverse::{ReverseCandidates, ReverseHistory, ReverseQuery};
 mod updates;
 mod library_updates;
 pub use library_updates::HostFavoriteCheck;

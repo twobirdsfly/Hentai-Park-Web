@@ -312,3 +312,87 @@ impl SourceService {
         }))
     }
 }
+
+/// 保留原客户端的文件名、图片散列、服务列表和最近二十次查询。
+#[derive(Object)]
+pub struct ReverseHistory {
+    rows: Vec<Value>,
+}
+
+#[uniffi::export]
+impl ReverseHistory {
+    pub fn entries(&self) -> String {
+        let entries: Vec<_> = self.rows.iter().take(20).filter_map(|row| {
+            let id = row["id"].as_str()?;
+            let encoded = row["image"].as_str()?;
+            if encoded.is_empty() || encoded.len() > 2_400_000 { return None; }
+            let sources = row["sources"].as_array()?;
+            if !sources.iter().all(Value::is_string) { return None; }
+            Some(json!({"id": id, "sources": sources, "time": row["time"]}))
+        }).collect();
+        Value::Array(entries).to_string()
+    }
+
+    pub fn picture(&self, id: String) -> Result<Vec<u8>> {
+        let encoded = self.rows.iter().take(20).find(|row| row["id"] == id)
+            .and_then(|row| row["image"].as_str()).filter(|v| v.len() <= 2_400_000)
+            .ok_or(SourceFailure::Storage)?;
+        STANDARD.decode(encoded).map_err(|_| SourceFailure::Storage)
+    }
+}
+
+impl ProgressStore {
+    fn reverse_rows(&self) -> Result<Vec<Value>> {
+        let file = match std::fs::File::open(self.root.join("reverse_search_history.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(SourceFailure::Storage),
+        };
+        if file.metadata().map_err(|_| SourceFailure::Storage)?.len() > 52 * 1024 * 1024 {
+            return Err(SourceFailure::Storage);
+        }
+        serde_json::from_reader(std::io::BufReader::new(file)).map_err(|_| SourceFailure::Storage)
+    }
+
+    fn persist_reverse_rows(&self, rows: &[Value]) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.root).map_err(|_| SourceFailure::Storage)?;
+        serde_json::to_writer(&mut file, rows).map_err(|_| SourceFailure::Storage)?;
+        file.as_file().sync_all().map_err(|_| SourceFailure::Storage)?;
+        file.persist(self.root.join("reverse_search_history.json")).map_err(|_| SourceFailure::Storage)?;
+        Ok(())
+    }
+}
+
+#[uniffi::export]
+impl ProgressStore {
+    pub fn reverse_history(&self) -> Result<Arc<ReverseHistory>> {
+        let _guard = park_storage::recovery::gate(&self.root, false).map_err(|_| SourceFailure::Storage)?;
+        Ok(Arc::new(ReverseHistory { rows: self.reverse_rows()? }))
+    }
+
+    pub fn remember_reverse_image(&self, bytes: Vec<u8>, sources: Vec<String>, time: String) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        if bytes.is_empty() || bytes.len() > 1_800_000 || sources.is_empty()
+            || sources.len() > 256 || sources.iter().any(|k| !park_storage::recovery::valid_key(k))
+            || time.len() > 48 {
+            return Err(SourceFailure::Configuration);
+        }
+        let _guard = park_storage::recovery::gate(&self.root, true).map_err(|_| SourceFailure::Storage)?;
+        if library_updates::settings(self)?["incognito"] == true { return Ok(()); }
+        let id = format!("{:x}", Sha256::digest(&bytes));
+        let mut rows = self.reverse_rows()?;
+        rows.retain(|row| row["id"] != id);
+        rows.truncate(19);
+        rows.insert(0, json!({"id":id,"image":STANDARD.encode(bytes),"sources":sources,"time":time}));
+        self.persist_reverse_rows(&rows)
+    }
+
+    pub fn remove_reverse_images(&self, ids: Vec<String>) -> Result<()> {
+        let _guard = park_storage::recovery::gate(&self.root, true).map_err(|_| SourceFailure::Storage)?;
+        let mut rows = self.reverse_rows()?;
+        let before = rows.len();
+        rows.retain(|row| !ids.iter().any(|id| row["id"].as_str() == Some(id.as_str())));
+        if rows.len() != before { self.persist_reverse_rows(&rows)?; }
+        Ok(())
+    }
+}

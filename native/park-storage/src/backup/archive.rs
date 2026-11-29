@@ -208,6 +208,17 @@ pub fn automatic_if_due(
     timestamp: &str,
     cancelled: impl Fn() -> bool,
 ) -> Result<Option<String>> {
+    automatic_with_snapshot(db, root, dir, timestamp, || Ok(None), cancelled)
+}
+
+pub(super) fn automatic_with_snapshot(
+    db: &Connection,
+    root: &Path,
+    dir: &Path,
+    timestamp: &str,
+    sources: impl FnOnce() -> Result<Option<Value>>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<String>> {
     ready(root)?;
     let mut settings = object(read_json(&root.join("settings.json"))?)?;
     let int = |key: &str, fallback: i64| {
@@ -239,7 +250,8 @@ pub fn automatic_if_due(
             dir,
             timestamp,
             |out| {
-                encode::write_at(
+                let desktop_sources = sources()?;
+                encode::write_sections(
                     db,
                     root,
                     out,
@@ -249,6 +261,7 @@ pub fn automatic_if_due(
                     true,
                     now as u128,
                     &cancelled,
+                    desktop_sources.as_ref(),
                 )
             },
             &cancelled,

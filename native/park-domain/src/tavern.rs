@@ -5,6 +5,19 @@ use std::io::Cursor;
 #[derive(Debug)]
 pub struct InvalidResource;
 type Result<T> = std::result::Result<T, InvalidResource>;
+pub fn validate_portrait(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() || bytes.len() > 12 * 1024 * 1024 {
+        return Err(InvalidResource);
+    }
+    let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info().map_err(|_| InvalidResource)?;
+    let info = reader.info();
+    if u64::from(info.width) * u64::from(info.height) > 40_000_000 {
+        return Err(InvalidResource);
+    }
+    while reader.next_row().map_err(|_| InvalidResource)?.is_some() {}
+    reader.finish().map_err(|_| InvalidResource)
+}
+
 fn metadata(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut reader = png::Decoder::new(Cursor::new(bytes))
         .read_info()

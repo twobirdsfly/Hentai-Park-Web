@@ -3,6 +3,11 @@ use park_storage::tavern as store;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[uniffi::export]
+pub fn validate_tavern_portrait(image: Vec<u8>) -> Result<()> {
+    park_domain::tavern::validate_portrait(&image).map_err(|_| StorageError::InvalidTavernResource)
+}
+
+#[uniffi::export]
 pub fn review_tavern_proposal(
     kind: String,
     base: String,
@@ -117,6 +122,7 @@ impl From<store::Entry> for TavernEntry {
 }
 #[derive(uniffi::Record)]
 pub struct TavernEditor {
+    pub portrait: Option<Vec<u8>>,
     pub key: String,
     pub content: String,
     pub recovered: bool,
@@ -166,6 +172,7 @@ impl ProgressStore {
         let r = store::editor(&db, uid.as_deref(), &kind, private)?;
         Ok(TavernEditor {
             key: r.key,
+            portrait: r.portrait,
             content: r.content,
             recovered: r.recovered,
         })
@@ -184,6 +191,20 @@ impl ProgressStore {
             previous.as_deref(),
         )?)
     }
+    pub fn write_tavern_portrait(&self, uid: Option<String>, key: String, content: String,
+                                 previous: Option<String>, previous_image: Option<String>, image: Vec<u8>) -> Result<()> {
+        let mut db = self.lock()?;
+        Ok(store::write_portrait(&mut db, uid.as_deref(), &key, &content, previous.as_deref(),
+                                 previous_image.as_deref(), &image)?)
+    }
+
+    pub fn save_private_tavern_portrait(&self, uid: Option<String>, key: String, content: String,
+                                        image: Vec<u8>, copy: bool) -> Result<String> {
+        let mut db = self.lock()?;
+        Ok(store::save_card_as(&mut db, uid.as_deref(), "character", &key, &content, true, now()?,
+                               store::CardWrite::PrivatePortrait { image: &image, copy })?)
+    }
+
     pub fn discard_tavern_draft(&self, key: String, expected: String) -> Result<()> {
         let db = self.lock()?;
         Ok(store::discard_draft(&db,&key,&expected)?)

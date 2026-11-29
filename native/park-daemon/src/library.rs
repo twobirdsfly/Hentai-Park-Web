@@ -71,9 +71,11 @@ pub async fn revisions(
 pub async fn downloads(State(app): State<App>) -> Result<Json<Value>, ApiError> {
     let items=read(app,|db|json_rows(db,"SELECT json_object('taskId',t.task_id,'source',t.source,'workId',t.work_id,'chapterId',t.chapter_id,'variant',t.variant,
         'status',t.status,'failureCode',t.failure_code,'workTitle',coalesce(w.title,t.work_id),'chapterTitle',coalesce(c.title,t.chapter_id),
+        'contentDomain',w.category,'categoryIds',json(coalesce(collection.category_ids_json,'[]')),
         'mediaKind',w.media_kind,'completedCount',t.completed_count,'totalCount',t.total_count,'bytes',t.bytes,'version',t.version,
         'files',(SELECT json_group_array(json_object('id',f.id,'bytes',f.bytes)) FROM download_files f WHERE f.task_id=t.task_id AND f.status='completed'))
         FROM download_tasks t LEFT JOIN works w ON t.source=w.source AND t.work_id=w.work_id
+        LEFT JOIN work_collections collection ON collection.source=t.source AND collection.work_id=t.work_id
         LEFT JOIN chapters c ON c.source=t.source AND c.work_id=t.work_id AND c.chapter_id=t.chapter_id ORDER BY t.created_at DESC,t.task_id",[])).await?;
     Ok(Json(json!({"items":items})))
 }

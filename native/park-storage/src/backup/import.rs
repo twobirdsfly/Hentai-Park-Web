@@ -19,6 +19,7 @@ use url::Url;
 pub struct Import {
     pub files: BTreeMap<String, Value>,
     pub cookies: BTreeMap<String, Partition>,
+    pub missing_urls: BTreeMap<String, String>,
     pub(super) data: Value,
 }
 fn notes(root: &Path, incoming: &Value) -> Result<Value> {
@@ -130,6 +131,7 @@ impl Import {
         let mut out = Self {
             files: BTreeMap::new(),
             cookies: BTreeMap::new(),
+            missing_urls: BTreeMap::new(),
             data: Value::Null,
         };
         if !data["settings"].is_null() {
@@ -255,6 +257,11 @@ impl Import {
             }
             if !installed.contains_key(key) {
                 if let Some(meta) = incoming.get(key) {
+                    if meta["origin"] == "url" {
+                        if let Some(url) = meta["url"].as_str() {
+                            self.missing_urls.insert(key.to_owned(), url.to_owned());
+                        }
+                    }
                     state.insert("restoreMetadata".into(), meta.clone());
                 }
             }

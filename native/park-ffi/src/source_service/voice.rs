@@ -23,15 +23,8 @@ fn parse(bytes: &[u8], format: &str) -> Result<Vec<VoiceCue>> {
         })
         .collect())
 }
-#[uniffi::export]
 impl SourceService {
-    pub fn voice_subtitles(
-        &self,
-        source: String,
-        work: String,
-        node: String,
-        request: Arc<Request>,
-    ) -> Result<Vec<VoiceCue>> {
+    fn read_voice_attachment(&self, source: String, work: String, node: String, request: Arc<Request>, subtitles: bool) -> Result<(Vec<u8>, String)> {
         let (manifest, result) = self.catalog.invoke(
             &source,
             "voiceResource",
@@ -39,10 +32,11 @@ impl SourceService {
             plugins::budget(&request),
         )?;
         let value = downloads::checked(result)?;
-        let format = value["format"]
-            .as_str()
-            .filter(|s| matches!(*s, "vtt" | "srt" | "lrc"))
-            .ok_or(SourceFailure::Unsupported)?;
+        let format = value["format"].as_str().unwrap_or_default().to_owned();
+        if subtitles && !matches!(format.as_str(), "vtt" | "srt" | "lrc") {
+            return Err(SourceFailure::Unsupported);
+        }
+        let limit = if subtitles { 2 } else { 20 } * 1024 * 1024;
         let line = VideoSource::from_plugin(&manifest, &value)?;
         let session = self
             .routes
@@ -56,10 +50,28 @@ impl SourceService {
                 &self.routes.transport,
                 &session,
                 &line,
-                2 * 1024 * 1024,
+                limit,
                 &request.cancelled,
             ))?;
-        parse(&bytes, format)
+        Ok((bytes, format))
+    }
+}
+#[uniffi::export]
+impl SourceService {
+    pub fn voice_subtitles(
+        &self,
+        source: String,
+        work: String,
+        node: String,
+        request: Arc<Request>,
+    ) -> Result<Vec<VoiceCue>> {
+        let (bytes, format) = self.read_voice_attachment(source, work, node, request, true)?;
+        parse(&bytes, &format)
+    }
+
+    pub fn voice_attachment(&self, source: String, work: String, node: String, request: Arc<Request>) -> Result<Vec<u8>> {
+        let (bytes, _) = self.read_voice_attachment(source, work, node, request, false)?;
+        Ok(bytes)
     }
 }
 #[uniffi::export]

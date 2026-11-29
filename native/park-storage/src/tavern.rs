@@ -24,6 +24,7 @@ pub struct Entry {
     pub search_terms: String,
 }
 pub struct Editor {
+    pub portrait: Option<Vec<u8>>,
     pub key: String,
     pub content: String,
     pub recovered: bool,
@@ -204,29 +205,30 @@ fn blank(kind: &str) -> Result<Value> {
     }
 }
 pub fn editor(db: &Connection, uid: Option<&str>, kind: &str, private: bool) -> Result<Editor> {
-    let (key, base) = if let Some(uid) = uid {
+    let (key, base, saved_portrait) = if let Some(uid) = uid {
         let saved = asset(db, uid)?;
         if saved.kind != kind {
             return Err(Error::Invalid);
         }
-        (saved.key(uid)?, saved.card)
+        (saved.key(uid)?, saved.card, (saved.format == "png").then_some(saved.bytes))
     } else {
-        (format!("new:{kind}"), blank(kind)?.to_string())
+        (format!("new:{kind}"), blank(kind)?.to_string(), None)
     };
     let draft = if private {
         None
     } else {
         db.query_row(
-            "SELECT content FROM tavern_drafts WHERE id=?",
+            "SELECT content,portrait FROM tavern_drafts WHERE id=?",
             [&key],
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
         )
         .optional()?
     };
     Ok(Editor {
         key,
         recovered: draft.is_some(),
-        content: draft.unwrap_or(base),
+        content: draft.as_ref().map(|row| row.0.clone()).unwrap_or(base),
+        portrait: draft.and_then(|row| row.1).or(saved_portrait),
     })
 }
 
@@ -253,6 +255,21 @@ pub fn write_draft(
     if changed == 0 {
         return Err(Error::Conflict);
     }
+    Ok(())
+}
+
+pub fn write_portrait(db: &mut Connection, uid: Option<&str>, key: &str, content: &str,
+                      previous: Option<&str>, previous_image: Option<&str>, bytes: &[u8]) -> Result<()> {
+    park_domain::tavern::validate_portrait(bytes).map_err(|_| Error::Invalid)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = editor(&tx, uid, "character", false)?;
+    let digest = current.portrait.as_ref().map(|data| format!("{:x}", Sha256::digest(data)));
+    if key != current.key || digest.as_deref() != previous_image {
+        return Err(Error::Conflict);
+    }
+    write_draft(&tx, key, content, previous)?;
+    tx.execute("UPDATE tavern_drafts SET portrait=? WHERE id=?", params![bytes, key])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -284,6 +301,7 @@ pub fn save_card(
 pub enum CardWrite<'a> {
     Update,
     Copy,
+    PrivatePortrait { image: &'a [u8], copy: bool },
     Restore { previous: &'a str },
 }
 
@@ -329,7 +347,15 @@ pub fn save_card_as(
             return Err(Error::Conflict);
         }
     }
-    let image = draft.as_ref().and_then(|(_, p)| p.as_deref()).or_else(|| {
+    let private_image = match write {
+        CardWrite::PrivatePortrait { image, .. } => {
+            if !private || kind != "character" { return Err(Error::Invalid); }
+            park_domain::tavern::validate_portrait(image).map_err(|_| Error::Invalid)?;
+            Some(image)
+        }
+        _ => None,
+    };
+    let image = private_image.or_else(|| draft.as_ref().and_then(|(_, p)| p.as_deref())).or_else(|| {
         saved
             .as_ref()
             .filter(|a| a.format == "png")
@@ -339,7 +365,7 @@ pub fn save_card_as(
     let format = if image.is_some() { "png" } else { "json" };
     let fields = raw.get("data").filter(|v| v.is_object()).unwrap_or(&raw);
     let title = fields["name"].as_str().unwrap_or("").trim();
-    let id = match uid.filter(|_| !matches!(write, CardWrite::Copy)) {
+    let id = match uid.filter(|_| !matches!(write, CardWrite::Copy | CardWrite::PrivatePortrait { copy: true, .. })) {
         Some(id) => {
             tx.execute("UPDATE tavern_resources SET item_json=CASE WHEN ?1='' THEN item_json ELSE json_set(item_json,'$.title',?1) END,
                 card_json=?2,original=?3,saved_at=?4,format=?5 WHERE uid=?6",params![title,raw.to_string(),bytes,now,format,id])?;

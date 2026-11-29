@@ -402,6 +402,15 @@ impl ProgressStore {
                      rusqlite::params![source,dimension,target], |row| row.get(0)).map_err(storage)
     }
 
+    pub fn edit_host_subscription(
+        &self, original: String, source: String, dimension: String, target: String, label: String,
+    ) -> Result<bool> {
+        let mut db = self.lock().map_err(storage)?;
+        sub::migrate(&mut db, &self.root).map_err(storage)?;
+        sub::save_target(&mut db, Some(&original), &source, &dimension, &target, &label, now_ms()?)
+            .map_err(storage)
+    }
+
     pub fn check_host_subscription(&self, id: String, hours: i64, force: bool,
                                    reader: Box<dyn SubscriptionReader>, request: Arc<Request>) -> Result<bool> {
         if !(0..=24).contains(&hours) { return Err(SourceFailure::Configuration); }

@@ -178,6 +178,13 @@ fn snapshot(root: &Path, installed: &Object, credentials: bool) -> Result<Value>
     }
     Ok(out)
 }
+pub fn automatic_desktop_if_due(
+    db: &Connection, root: &Path, dir: &Path, timestamp: &str, installed: &Object,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<String>> {
+    archive::automatic_with_snapshot(db, root, dir, timestamp, || snapshot(root, installed, false).map(Some), cancelled)
+}
+
 pub fn save_desktop(
     db: &Connection,
     root: &Path,
