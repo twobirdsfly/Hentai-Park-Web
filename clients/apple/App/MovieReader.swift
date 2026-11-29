@@ -289,9 +289,6 @@ struct MovieReader: View {
   @State private var retry = 0
   @State private var line: MoviePlayback.Line?
   @State private var changing = false
-  #if os(iOS)
-  @GestureState private var holdingMovie = false
-  #endif
   @State private var webReady = false
   @State private var webFailed = false
   @Environment(\.scenePhase) private var phase
@@ -345,20 +342,7 @@ struct MovieReader: View {
           Button(tr("播放")) { playback.startWeb() }.disabled(obscured || phase != .active)
         }
       } else if let player = playback.player {
-        VideoPlayer(player: player)
-          .accessibilityIdentifier("movie-player")
-          #if os(macOS)
-          .background(MovieMouseHold(enabled: phase == .active && !obscured, change: playback.holdSpeed))
-          #else
-          .simultaneousGesture(LongPressGesture(minimumDuration: 0.45)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .updating($holdingMovie) { value, held, _ in
-              if case .second(true, _) = value { held = true }
-            })
-          .onChange(of: holdingMovie) { held in
-            playback.holdSpeed(held && phase == .active && !obscured)
-          }
-          #endif
+        movieSurface(player)
           .overlay(alignment: .topTrailing) {
             if playback.temporarySpeed {
               Text("2×").monospacedDigit().padding(6).background(.regularMaterial, in: Capsule())
@@ -424,6 +408,17 @@ struct MovieReader: View {
     #endif
     .onDisappear { playback.close() }
   }
+  @ViewBuilder private func movieSurface(_ player: AVPlayer) -> some View {
+    #if os(iOS)
+      MovieTouchPlayer(player: player, holdEnabled: phase == .active && !obscured, change: playback.holdSpeed)
+        .accessibilityIdentifier("movie-player")
+    #else
+      VideoPlayer(player: player)
+        .accessibilityIdentifier("movie-player")
+        .background(MovieMouseHold(enabled: phase == .active && !obscured, change: playback.holdSpeed))
+    #endif
+  }
+
   private func changeTrack(_ track: VoiceNode, play: Bool? = nil) {
     guard !transitioned, let selectTrack else { return }
     let resume = play ?? (playback.player?.timeControlStatus != .paused && playback.player != nil)
@@ -436,6 +431,69 @@ struct MovieReader: View {
   }
 
 }
+
+#if os(iOS)
+@MainActor private struct MovieTouchPlayer: UIViewControllerRepresentable {
+  let player: AVPlayer
+  let holdEnabled: Bool
+  let change: (Bool) -> Void
+
+  final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+    var change: ((Bool) -> Void)?
+    lazy var hold: UILongPressGestureRecognizer = {
+      let press = UILongPressGestureRecognizer(target: self, action: #selector(track(_:)))
+      press.minimumPressDuration = 0.45
+      press.cancelsTouchesInView = false
+      press.delaysTouchesBegan = false
+      press.delaysTouchesEnded = false
+      press.delegate = self
+      return press
+    }()
+
+    @objc private func track(_ gesture: UILongPressGestureRecognizer) {
+      switch gesture.state {
+      case .began: change?(true)
+      case .cancelled, .ended, .failed: change?(false)
+      default: break
+      }
+    }
+
+    func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+      var view = touch.view
+      while let current = view {
+        if current is UIControl { return false }
+        view = current.superview
+      }
+      return true
+    }
+
+    func gestureRecognizer(_ gesture: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator() }
+
+  func makeUIViewController(context: Context) -> AVPlayerViewController {
+    let controller = AVPlayerViewController()
+    controller.player = player
+    controller.view.addGestureRecognizer(context.coordinator.hold)
+    return controller
+  }
+
+  func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+    if controller.player !== player { controller.player = player }
+    context.coordinator.change = change
+    context.coordinator.hold.isEnabled = holdEnabled
+  }
+
+  static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: Coordinator) {
+    controller.view.removeGestureRecognizer(coordinator.hold)
+    coordinator.change?(false)
+    coordinator.change = nil
+    controller.player = nil
+  }
+}
+#endif
 
 #if os(macOS)
 @MainActor private struct MovieMouseHold: NSViewRepresentable {

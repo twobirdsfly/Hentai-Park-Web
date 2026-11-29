@@ -835,44 +835,70 @@ private enum LibraryDestination {
         target.updateCommands(steps.filter { canAdvance($0.value) })
     }
 
+    static func dismantleUIView(_ target: Target, coordinator: ()) { target.detach() }
+
     final class Target: UIView {
         private var steps: [String: Int32] = [:]
+        private weak var owner: UIViewController?
+        private var commands: [UIKeyCommand] = []
+        private let identifier = UUID().uuidString
         var advance: ((Int32) -> Void)?
-        override var canBecomeFirstResponder: Bool { true }
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
 
-        func updateCommands(_ commands: [String: Int32]) {
-            guard commands != steps else { return }
-            steps = commands
-            restoreReaderFocus()
+        func updateCommands(_ values: [String: Int32]) {
+            guard values != steps || owner == nil else { return }
+            steps = values
+            install()
         }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            restoreReaderFocus()
+            install()
         }
 
-        private func restoreReaderFocus() {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.window?.isKeyWindow == true, !self.steps.isEmpty,
-                      !self.isFirstResponder else { return }
-                self.becomeFirstResponder()
-            }
-        }
-
-        override var keyCommands: [UIKeyCommand]? {
-            steps.keys.sorted().map { key in
-                let command = UIKeyCommand(input: key, modifierFlags: [], action: #selector(turn(_:)))
+        private func install() {
+            detach()
+            guard let window, !steps.isEmpty else { return }
+            var responder = next
+            while let current = responder, !(current is UIViewController) { responder = current.next }
+            guard let controller = responder as? UIViewController else { return }
+            owner = controller
+            NotificationCenter.default.addObserver(self, selector: #selector(turn(_:)),
+                                                  name: .parkReaderHardwareKey, object: window)
+            for key in steps.keys.sorted() {
+                let command = UIKeyCommand(title: "", action: #selector(UIWindow.parkReaderTurn(_:)),
+                                           input: key, modifierFlags: [], propertyList: identifier)
                 command.wantsPriorityOverSystemBehavior = true
                 command.allowsAutomaticMirroring = false
-                return command
+                controller.addKeyCommand(command)
+                commands.append(command)
             }
         }
 
-        @objc private func turn(_ command: UIKeyCommand) {
-            guard window?.isKeyWindow == true, let input = command.input, let delta = steps[input] else { return }
+        func detach() {
+            NotificationCenter.default.removeObserver(self, name: .parkReaderHardwareKey, object: nil)
+            for command in commands { owner?.removeKeyCommand(command) }
+            commands.removeAll()
+            owner = nil
+        }
+
+        @objc private func turn(_ event: Notification) {
+            guard window?.isKeyWindow == true, owner?.presentedViewController == nil,
+                  let command = event.userInfo?["command"] as? UIKeyCommand,
+                  command.propertyList as? String == identifier, let input = command.input,
+                  let delta = steps[input] else { return }
             advance?(delta)
         }
+    }
+}
+
+private extension Notification.Name {
+    static let parkReaderHardwareKey = Notification.Name("park.reader.hardwareKey")
+}
+
+private extension UIWindow {
+    @objc func parkReaderTurn(_ command: UIKeyCommand) {
+        NotificationCenter.default.post(name: .parkReaderHardwareKey, object: self, userInfo: ["command": command])
     }
 }
 #endif
@@ -1286,7 +1312,7 @@ private struct ComicContentTop: PreferenceKey {
     @Namespace private var viewport
     private var gap: CGFloat { CGFloat(appearance?.gap ?? 0) }
 
-    private static func visiblePage(top: CGFloat, height: CGFloat, gap: CGFloat,
+    fileprivate static func visiblePage(top: CGFloat, height: CGFloat, gap: CGFloat,
                                     count: Int32, waitingFor target: Int32?) -> Int32? {
         let stride = height + gap
         guard height > 0, stride > 0, top.isFinite, count > 0 else { return nil }
@@ -1343,15 +1369,58 @@ private struct ComicContentTop: PreferenceKey {
                 .onChange(of: gap) { _ in
                     align(aligningTo ?? jump ?? initial, height: area.size.height, using: reader)
                 }
-                .onPreferenceChange(ComicContentTop.self) { top in
-                    lastTop = top
-                    guard initialized, let top,
-                          let page = Self.visiblePage(top: top, height: area.size.height, gap: gap,
-                                                      count: count, waitingFor: aligningTo) else { return }
-                    aligningTo = nil
-                    visible(page)
-                }
+                .modifier(ComicScrollProgress(height: area.size.height, gap: gap, count: count,
+                                              initialized: initialized, aligningTo: $aligningTo,
+                                              lastTop: $lastTop, visible: visible))
             }
+        }
+    }
+}
+
+@MainActor private struct ComicScrollProgress: ViewModifier {
+    let height: CGFloat
+    let gap: CGFloat
+    let count: Int32
+    let initialized: Bool
+    @Binding var aligningTo: Int32?
+    @Binding var lastTop: CGFloat?
+    let visible: (Int32) -> Void
+    @State private var userScrolling = false
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 18, *) {
+            content
+                .onScrollGeometryChange(for: Int32.self) { geometry in
+                    ComicPageStrip.visiblePage(top: -geometry.visibleRect.minY, height: height,
+                                               gap: gap, count: count, waitingFor: nil) ?? 0
+                } action: { _, page in
+                    if initialized && userScrolling { visible(page) }
+                }
+                .onScrollPhaseChange { _, phase, context in
+                    let following = phase == .interacting || phase == .decelerating
+                    if initialized, following || userScrolling,
+                       let page = ComicPageStrip.visiblePage(top: -context.geometry.visibleRect.minY,
+                                                            height: height, gap: gap, count: count, waitingFor: nil) {
+                        aligningTo = nil
+                        visible(page)
+                    }
+                    userScrolling = following
+                }
+        } else { measured(content) }
+        #else
+        measured(content)
+        #endif
+    }
+
+    private func measured(_ content: Content) -> some View {
+        content.onPreferenceChange(ComicContentTop.self) { top in
+            lastTop = top
+            guard initialized, let top,
+                  let page = ComicPageStrip.visiblePage(top: top, height: height, gap: gap,
+                                                       count: count, waitingFor: aligningTo) else { return }
+            aligningTo = nil
+            visible(page)
         }
     }
 }
