@@ -37,6 +37,7 @@ struct Ready {
     last: u64,
 }
 struct State {
+    per_host: usize,
     serial: u64,
     preferred: usize,
     active: usize,
@@ -49,7 +50,6 @@ struct State {
 pub struct ImagePool {
     state: Mutex<State>,
     maximum: usize,
-    per_host: usize,
 }
 pub struct ImageTicket {
     pool: Arc<ImagePool>,
@@ -71,6 +71,7 @@ impl ImagePool {
     pub fn new(maximum: usize, per_host: usize) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
+                per_host: per_host.max(1),
                 serial: 0,
                 preferred: 0,
                 active: 0,
@@ -81,8 +82,11 @@ impl ImagePool {
                 browsers: 0,
             }),
             maximum: maximum.max(1),
-            per_host: per_host.max(1),
         })
+    }
+    pub fn set_per_host(self: &Arc<Self>, limit: usize) {
+        self.state.lock().unwrap().per_host = limit.max(1);
+        self.schedule();
     }
     pub fn request(
         self: &Arc<Self>,
@@ -133,7 +137,7 @@ impl ImagePool {
                 .iter()
                 .filter(|(_, j)| {
                     j.action.is_some()
-                        && state.hosts.get(&j.route.host).copied().unwrap_or(0) < self.per_host
+                        && state.hosts.get(&j.route.host).copied().unwrap_or(0) < state.per_host
                         && j.route.browser_session.as_ref().is_none_or(|id| {
                             state.browsers < 4 && state.sessions.get(id).copied().unwrap_or(0) < 2
                         })
