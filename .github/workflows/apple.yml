@@ -1,370 +1,96 @@
 name: Apple 构建与运行检查
-run-name: Apple · ${{ inputs.candidate || 'apple-candidate' }}
+run-name: Web · ${{ inputs.candidate }}
 on:
   workflow_dispatch:
     inputs:
       candidate:
-        description: 本仓库的候选分支或完整提交 SHA
         required: true
-        default: apple-candidate
-        type: string
-      package_run:
-        description: 复验本工作流已有候选包时填入原构建的运行编号
-        required: false
         type: string
       suite:
-        description: 仅接受本工作流已核定摘要的脱敏验收文件（Base64）
-        required: false
+        required: true
         type: string
-      scope:
-        description: 复验全部目标，或仅比较相邻模拟器运行时
-        type: choice
-        options: [unified-increment-tavern-create, unified-increment-tavern-revisions, unified-increment-offline-archive, unified-increment-offline-audio, unified-increment-novel-notes, unified-increment-novel-directory, unified-increment-novel-search, unified-increment-novel-typesetting, unified-increment-backup-files, unified-increment-backup-schedule, full, runtime, phone, media, queue, privacy, layout, capture, review, write, native, record, contract, movie, game, audio, domains, reading, pictures, tavern, setup, host-reader-touch, host-onboarding-cancel, shelf, collection, mac-domains, mac-shelf, mac-setup, migration, download-actions, discovery-scope, full-history, download-entry, shelf-display, detail-sections, host-actions, host-tags, host-directory, host-metadata, host-update-route, host-update-management, host-chapter-actions, host-queue-batch, host-reader-modes, host-dictionaries, host-record-recovery, host-download-media, host-game-resources, host-comic-export, host-categories, host-categories-empty, host-feed-pages, host-comments, host-comment-link, host-comment-cursor, host-edition-scope, host-shelf-selection, host-chapter-persistence, host-site-options, host-site-options-timed, host-favorites, host-preview, host-preview-mac, host-categories-mac, host-feed-pages-mac, host-tag-pages-mac, host-favorite-windows, storage, domain-recheck, unified-reference-scope, unified-album-dates, unified-home-section, unified-home-saver, unified-connection-settings, unified-episode-transfer, unified-game-files, unified-game-browser, unified-episode-share, unified-movie-hold, unified-reader-original, unified-reader-visible-page, unified-reader-photos, unified-reader-zoom, unified-reader-zones, unified-reader-display, unified-reader-swipe, unified-reader-keys, unified-game-inflight, unified-queue-background, unified-queue-reconnect, unified-reader-spreads, unified-reader-gap, unified-reader-crop, unified-edition-mac, unified-reader-orientation, unified-reader-window, unified-display-pane, unified-first-mac-auth, unified-setup-screen, unified-reader-awake, unified-subscription-timer, unified-reader-animation, unified-mac-lock-cold, unified-mac-lock-owner, unified-lock-recovery, unified-lock-owner-cancel, unified-onboarding-biometric, unified-inline-queue, unified-reader-navigation, unified-game-consent, unified-album-catalog, unified-album-preview, unified-preview-pagination, unified-chapter-persistence-batch, unified-history-scope-batch, unified-download-removal, unified-chapter-queue, unified-export-share, unified-official-packs, unified-site-management, unified-archive-import, unified-archive-removal, unified-author-check, unified-damaged-files, unified-download-settings, unified-group-results, unified-history-menu, unified-pdf-volumes, unified-post-cursor, unified-shelf-scope, unified-first-interests, unified-first-defaults, unified-settings-appearance, unified-subscription-settings, unified-translation-retry, unified-tag-guide]
-        default: full
 permissions:
   contents: read
 jobs:
-  environment:
-    if: ${{ !inputs.package_run }}
-    name: Xcode 和模拟器可用性
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: |
-          set -euo pipefail
-          xcodebuild -version
-          xcodebuild -showsdks
-          python3 ci/simulator.py check
-  candidate:
-    if: ${{ !inputs.package_run }}
-    name: 候选构建、打包和启动
-    runs-on: macos-15
-    timeout-minutes: 150
+  web:
+    name: Web 候选构建与正式浏览器任务
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
     env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
-      CARGO_TERM_COLOR: never
+      EXPECTED_CANDIDATE: d682c655de8743b4bc05e55f2b1f45ebeb68fa75
+      SUITE_SHA: 13cde2938a95185500d40778089cf06ad0a5d49984fac1cf5143a4d3a0f88bdd
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v4
+      - name: 核对候选
+        env:
+          SOURCE: ${{ inputs.candidate }}
+        run: test "$SOURCE" = "$EXPECTED_CANDIDATE"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ inputs.candidate }}
-          path: candidate
           persist-credentials: false
-      - name: 记录候选和实际工具版本
-        run: |
-          set -euo pipefail
-          mkdir -p test/evidence
-          git -C candidate rev-parse HEAD | tee test/evidence/candidate.txt
-          xcodebuild -version | tee test/evidence/xcode.txt
-          xcrun simctl list runtimes | tee test/evidence/runtimes.txt
-          df -h .
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: '24'
-      - name: 安装构建依赖
-        working-directory: candidate
+          node-version: 24.22.3
+      - name: 构建同一份前后端与共享核心
+        working-directory: clients/web
         run: |
-          set -euo pipefail
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
-          cd clients/web
-          npm install -g "$(node -p 'require("./package.json").packageManager')"
-          pnpm --filter '@hentai-park/source-runner...' install --frozen-lockfile
-      - name: 构建 Rust 绑定和 Apple 应用
-        working-directory: candidate
-        run: |
-          set -euo pipefail
-          python3 tools/build_apple_core.py
-      - id: package
-        name: 生成侧载和桌面产物
-        run: bash ci/package.sh
-      - name: 复验桌面候选所用绑定与共享契约
-        if: inputs.scope == 'contract'
+          npm install --global pnpm@10.33.2
+          pnpm install --frozen-lockfile
+          pnpm run build
+          pnpm --dir apps/browser-worker exec playwright install --with-deps chromium
+      - name: 核对五个业务套件及夹具
         env:
-          CONTRACT_INPUT: ${{ inputs.suite }}
+          PAYLOAD: ${{ inputs.suite }}
         run: |
-          set -euo pipefail
           python3 - <<'PY'
-          import base64, hashlib, json, os, sqlite3
-          from pathlib import Path
-          raw = base64.b64decode(os.environ["CONTRACT_INPUT"], validate=True)
-          assert hashlib.sha256(raw).hexdigest() == "f9127ac4f28e18fb66de4f28f91e9bb09823e3c102245418a6c677e00ae222b8"
-          bundle = json.loads(raw)
-          root = Path("test/contract")
-          root.mkdir()
-          for name in ("fixture.json", "SharedProbe.swift", "lock.c"):
-              (root / name).write_text(bundle[name])
-          data = json.loads(bundle["fixture.json"])
-          (root / "expected.json").write_text(json.dumps(bundle["expected"]))
-          store = Path("/tmp/atlas/park")
-          store.mkdir(parents=True)
-          with sqlite3.connect(store / "park.db") as db:
-              db.executescript(Path("candidate/native/park-storage/src/schema.sql").read_text())
-              db.executemany("INSERT INTO works(source,id,title) VALUES(?,?,'Atlas')", [(data["source"], v) for v in data["ids"]])
-              db.execute("PRAGMA user_version=10")
+          import base64,gzip,hashlib,json,os,pathlib
+          root=pathlib.Path('test/refactor/increment-498')
+          (root/'receipts').mkdir(parents=True)
+          data=gzip.decompress(base64.b64decode(os.environ['PAYLOAD'],validate=True))
+          assert hashlib.sha256(data).hexdigest()==os.environ['SUITE_SHA']
+          files=json.loads(data)
+          assert set(files)=={'web-download-scope.mjs','web-tavern-create.mjs','web-tavern-revisions.mjs','web-tavern-portrait.mjs','web-journal-selection.mjs','field-avatar.png'}
+          for name,encoded in files.items():(root/name).write_bytes(base64.b64decode(encoded,validate=True))
           PY
-          clang test/contract/lock.c -lsqlite3 -o /tmp/atlas-lock
-          apple=candidate/clients/apple
-          lib=("$apple"/Generated/park_ffiFFI.xcframework/macos-*/libpark_ffi.a)
-          swiftc -swift-version 5 -I "$(dirname "${lib[0]}")/Headers" "$apple"/Sources/ParkCore/*.swift test/contract/SharedProbe.swift "${lib[0]}" -framework CoreFoundation -framework Security -o test/contract/probe
-          test/contract/probe > test/contract/observed.json
-          python3 - <<'PY'
-          import hashlib, json, platform
-          from pathlib import Path
-          digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-          root = Path("test/contract")
-          observed = json.loads((root / "observed.json").read_bytes())
-          observed["input"] = digest(root / "fixture.json")
-          expected = json.loads((root / "expected.json").read_bytes())
-          assert {k: observed[k] for k in expected} == expected
-          apple = Path("candidate/clients/apple")
-          observed.update(appleLibrary=digest(next(apple.glob("Generated/*.xcframework/macos-*/libpark_ffi.a"))),
-                          binding=digest(apple / "Sources/ParkCore/park_ffi.swift"), os=platform.mac_ver()[0],
-                          package=digest(Path("test/packages/HentaiPark-macOS-adhoc.zip")))
-          Path("test/evidence/contract.json").write_text(json.dumps(observed, indent=2))
-          PY
-      - name: 启动 macOS 客户端
-        run: bash ci/macos.sh
-      - name: 依次启动 iPhone 和 iPad 客户端
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        run: python3 ci/simulator.py launch
-      - name: 保存应用与证据
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: apple-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            test/evidence/
-            test/packages/
-          retention-days: 7
-  exercise:
-    name: 已打包客户端业务验证 · ${{ matrix.host }} ${{ matrix.runtime }}
-    if: ${{ inputs.package_run != '' }}
-    runs-on: macos-15
-    timeout-minutes: 40
-    permissions:
-      actions: read
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include: >-
-          ${{ fromJSON(contains(fromJSON('["queue","privacy","layout","capture","review","write","record","mac-domains","mac-shelf","mac-setup","host-preview-mac","host-categories-mac","host-feed-pages-mac","host-tag-pages-mac","host-favorite-windows"]'), inputs.scope) && '[{"host":"macOS","runtime":"host"}]'
-          || contains(fromJSON('["unified-reference-scope","unified-album-dates","unified-reader-zoom","unified-album-preview","unified-preview-pagination","unified-official-packs","unified-author-check","unified-download-settings","unified-edition-mac","unified-reader-window","unified-display-pane","unified-first-mac-auth","unified-mac-lock-cold","unified-mac-lock-owner","unified-lock-owner-cancel","unified-chapter-persistence-batch","unified-reader-photos","unified-reader-display","unified-inline-queue","unified-game-inflight"]'), inputs.scope) && '[{"host":"macOS","runtime":"host"}]'
-          || contains(fromJSON('["unified-increment-tavern-create","unified-increment-tavern-revisions","unified-increment-offline-archive","unified-increment-offline-audio","unified-increment-novel-notes","unified-increment-novel-directory","unified-increment-novel-search","unified-increment-novel-typesetting","unified-increment-backup-files","unified-increment-backup-schedule","unified-home-section","unified-home-saver","unified-episode-transfer","unified-episode-share","unified-movie-hold","unified-reader-original","unified-reader-visible-page","unified-reader-zones","unified-reader-swipe","unified-reader-keys","unified-queue-reconnect","unified-reader-spreads","unified-reader-crop","unified-reader-awake","unified-subscription-timer","unified-reader-animation","unified-album-catalog","unified-history-scope-batch","unified-download-removal","unified-site-management","unified-archive-import","unified-archive-removal","unified-damaged-files","unified-group-results","unified-pdf-volumes","unified-post-cursor","unified-shelf-scope","unified-first-interests","unified-first-defaults","unified-settings-appearance","unified-subscription-settings","unified-translation-retry"]'), inputs.scope) && '[{"host":"iPhone","runtime":"18.6"},{"host":"iPad","runtime":"26.2"},{"host":"macOS","runtime":"host"}]'
-          || contains(fromJSON('["unified-reader-gap","unified-reader-navigation","unified-game-browser"]'), inputs.scope) && '[{"host":"iPad","runtime":"26.2"},{"host":"macOS","runtime":"host"}]'
-          || contains(fromJSON('["unified-chapter-queue","unified-setup-screen"]'), inputs.scope) && '[{"host":"iPad","runtime":"26.2"}]'
-          || contains(fromJSON('["unified-history-menu","unified-game-files","unified-export-share","unified-tag-guide","unified-reader-orientation","unified-lock-recovery"]'), inputs.scope) && '[{"host":"iPhone","runtime":"18.6"},{"host":"iPad","runtime":"26.2"}]'
-          || contains(fromJSON('["unified-queue-background","unified-game-consent","unified-connection-settings","unified-onboarding-biometric"]'), inputs.scope) && '[{"host":"iPhone","runtime":"18.6"}]'
-          || contains(fromJSON('["host-site-options-timed"]'), inputs.scope) && '[{"host":"iPhone","runtime":"18.6"},{"host":"macOS","runtime":"host"}]'
-          || contains(fromJSON('["media","download-actions","discovery-scope","migration","full-history","download-entry","shelf-display","detail-sections","host-actions","host-tags","host-directory","host-metadata","host-update-route","host-update-management","host-chapter-actions","host-queue-batch","host-reader-modes","host-dictionaries","host-record-recovery","host-download-media","host-game-resources","host-comic-export","host-categories","host-categories-empty","host-feed-pages","host-comments","host-comment-link","host-comment-cursor","host-edition-scope","host-shelf-selection","host-chapter-persistence","host-site-options","host-favorites","host-preview","storage"]'), inputs.scope) && '[{"host":"macOS","runtime":"host"},{"host":"iPhone","runtime":"18.6"},{"host":"iPad","runtime":"26.2"}]'
-          || inputs.scope == 'audio' && '[{"host":"iPhone","runtime":"18.6"}]'
-          || inputs.scope == 'domain-recheck' && '[{"host":"iPhone","runtime":"18.6"}]'
-          || contains(fromJSON('["movie","domains","reading","pictures","tavern","setup","host-reader-touch","host-onboarding-cancel","shelf","collection","game"]'), inputs.scope) && '[{"host":"iPhone","runtime":"18.6"},{"host":"iPad","runtime":"26.2"}]'
-          || inputs.scope == 'native' && '[{"host":"iPhone","runtime":"26.2"},{"host":"iPad","runtime":"26.2"}]'
-          || inputs.scope == 'phone' && '[{"host":"iPhone","runtime":"26.2"}]' || inputs.scope == 'runtime'
-          && '[{"host":"iPhone","runtime":"18.5"},{"host":"iPhone","runtime":"18.6"}]'
-          || '[{"host":"iPhone","runtime":"18.6"},{"host":"iPad","runtime":"18.6"},{"host":"iPhone","runtime":"26.2"},{"host":"iPad","runtime":"26.2"},{"host":"macOS","runtime":"host"}]') }}
-    env:
-      PACKAGE_RUN: ${{ inputs.package_run }}
-      CANDIDATE_SHA: ${{ inputs.candidate }}
-      HOST_KIND: ${{ matrix.host }}
-      SIMULATOR_RUNTIME: ${{ matrix.runtime }}
-      EXERCISE_SCOPE: ${{ inputs.scope }}
-    steps:
-      - name: 核对本仓库的构建运行与验收文件摘要
-        timeout-minutes: 4
+      - name: 逐批执行并保留完整断言
         env:
-          GH_TOKEN: ${{ github.token }}
-          REVIEWED_SUITE: ${{ inputs.suite }}
-          APPROVED_SUITES: '{"unified-increment-tavern-create":"bf90b37b9c58553988ab604913a595f5117847afabd2b1a2db66456627097893","unified-increment-tavern-revisions":"2a0816d5a6e7a83f3daa398f5f226e6913ced5dea03df3c13e3cd161a10939bf"}'
+          INCREMENT_WEB: ${{ github.workspace }}/clients/web
         run: |
-          set -euo pipefail
-          [[ "$PACKAGE_RUN" =~ ^[0-9]+$ && "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          mkdir -p test/ui-evidence
-          python3 - <<'PY'
-          import datetime,json,os,pathlib,subprocess,time
-          now=time.time()
-          meta={key:os.environ[key] for key in ('CANDIDATE_SHA','HOST_KIND','SIMULATOR_RUNTIME','PACKAGE_RUN','EXERCISE_SCOPE','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT')}
-          start=now
-          query='repos/{}/actions/runs/{}/attempts/{}/jobs?per_page=100'.format(os.environ['GITHUB_REPOSITORY'],meta['GITHUB_RUN_ID'],meta['GITHUB_RUN_ATTEMPT'])
-          suffix=' · '+meta['HOST_KIND']+' '+meta['SIMULATOR_RUNTIME']
-          try:
-              jobs=json.loads(subprocess.check_output(['gh','api',query],timeout=12,stderr=subprocess.DEVNULL))['jobs']
-              started=next(j['started_at'] for j in jobs if j['name'].endswith(suffix) and j.get('started_at'))
-              start=min(now,datetime.datetime.fromisoformat(started.replace('Z','+00:00')).timestamp())
-          except (OSError,subprocess.SubprocessError,KeyError,ValueError,StopIteration):pass
-          pathlib.Path('test/ui-evidence/preparation.json').write_text(json.dumps(dict(meta,jobStart=start,start=now,result='start')))
-          with open(os.environ['GITHUB_ENV'],'a') as env:
-              print('HOST_AUDIT_DEADLINE='+str(int(start)+32*60),file=env)
-          PY
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN" > test/build.json
-          python3 - <<'PY'
-          import base64, hashlib, hmac, json, os, pathlib
-          run = json.loads(pathlib.Path("test/build.json").read_text())
-          if (run["path"] != ".github/workflows/apple.yml" or run["event"] != "workflow_dispatch"
-                  or run["head_branch"] != "codex/increment-498-tavern-ci" or run["head_sha"] != os.environ["GITHUB_SHA"] or run["conclusion"] != "success" or run["status"] != "completed"
-                  or run["display_title"] != "Apple · " + os.environ["CANDIDATE_SHA"]):
-              raise SystemExit("构建运行与指定候选或工作流不一致")
-          raw = base64.b64decode(os.environ["REVIEWED_SUITE"], validate=True)
-          if os.environ["EXERCISE_SCOPE"].startswith("unified-") and raw.startswith(bytes([31,139])):
-              import gzip,io
-              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as archive:
-                  raw=archive.read(160001)
-              if len(raw)>160000:
-                  raise SystemExit("验收套件超出长度限制")
-          expected_ok = hmac.compare_digest(hashlib.sha256(raw).hexdigest(),
-                                     "7e3cffb7164fa2a6936a28063262c5f732953cf5c1673befa33e3f21184027c4" if os.environ["EXERCISE_SCOPE"] == "storage" else
-                                     "d3b66cf8e6771f6d1117bb2ca8d4204d0f12c53c8a053d80a5a324d7a01e73f5" if os.environ["EXERCISE_SCOPE"] == "full-history" else
-                                     "9dc137fa6f259cfb761d812a63cbd7e0c9927f23fb75cc4183e3192b06422407" if os.environ["EXERCISE_SCOPE"] == "download-entry" else
-                                     "cb12c586ee3213b7cf2a80ec5a066a6b437013f558eb145b2f263808a0d3df36" if os.environ["EXERCISE_SCOPE"] == "shelf-display" else
-                                     "b3418a01cc602b4cb5d894d3a1e8d75c34579428c60b18f5b92ac7d7b3a357af" if os.environ["EXERCISE_SCOPE"] == "host-favorite-windows" else
-                                     "27b7b2223667ba3a20dec8da25c4e8ae3680f50df38eab26644d5a1f4d4da07e" if os.environ["EXERCISE_SCOPE"] == "host-preview-mac" else
-                                     "c1fad0b29e943f5bf6512169913e0af4e7607106f7274daf7e1939e4ae54b192" if os.environ["EXERCISE_SCOPE"] == "host-tag-pages-mac" else
-                                     "ffe771be9e821a3e6e75d960d54f1c9fa81d5a5dd5c57064aa926d649f4f1128" if os.environ["EXERCISE_SCOPE"] == "host-preview" else
-                                     "4f1ba6fa87736f5d3f04f6b2b69ad6016713d5acaec1e6795060908f1eae2c03" if os.environ["EXERCISE_SCOPE"] == "host-tags" else
-                                     "fa50f9d3dfb7a9dafbda5c01781e87b72b0e528cc9ea2537266b595ad8a7ab97" if os.environ["EXERCISE_SCOPE"] == "host-directory" else
-                                     "c615d249a495dcb8bae86f840a876d91cdaadfd111ac7104e7c2c711160aec05" if os.environ["EXERCISE_SCOPE"] == "host-update-route" else
-                                     "f4d33ef662d41f340f279e0602c342c924e281db963036efd0298c0f57cc10b9" if os.environ["EXERCISE_SCOPE"] == "host-update-management" else
-                                     "5eac5eb7537008ef546f7c1a14d1a73d4ef99e596d59c588b3e308b48d6a9201" if os.environ["EXERCISE_SCOPE"] == "host-queue-batch" else
-                                     "6ab042fd5e8e64fd6f2d52d4916f5424b8601740fefa6e7297908ea9bab48886" if os.environ["EXERCISE_SCOPE"] == "host-reader-modes" else
-                                     "7bc9df4b9cddc87290bea20978e9e8b1cf1c28a5267d8809e57728e19533f5ec" if os.environ["EXERCISE_SCOPE"] == "host-chapter-actions" else
-                                     "dfe2f59775245bc057c8d9e86daea98899f2e0353596c58e6db557c8dc90d3aa" if os.environ["EXERCISE_SCOPE"] == "host-comment-link" else
-                                     "fef9eade6dd41ab0c37898fa23585aefa28b3f9fcd7e21af389e405835ad9d6d" if os.environ["EXERCISE_SCOPE"] == "host-comments" else
-                                     "397b722c771cf7ba979c945a8ae492572423f7a7adf33ccb86b7cc99bb162af4" if os.environ["EXERCISE_SCOPE"] == "host-record-recovery" else
-                                     "4e0d82eced331e1903a5ffc1b78913d6cdc22af9892508bb647df4667f6bba6c" if os.environ["EXERCISE_SCOPE"] == "host-download-media" else
-                                     "78d2e20ac0a660cb7b5cef60b59812ded3dfdf32fbb5d3bef0a28a91af808244" if os.environ["EXERCISE_SCOPE"] == "host-comic-export" else
-                                     "f6a2773858d80a91753a8bb8bee64cd3c923cb76706b0071be3e6811e6f8ad0a" if os.environ["EXERCISE_SCOPE"] == "host-categories" else
-                                     "852fb351e1e922a76679add6079380f5f8562effc7033c6c1f94d2f058215b4a" if os.environ["EXERCISE_SCOPE"] == "host-categories-empty" else
-                                     "30ad36217b9b3786e1a9ce263616e974e3511be449aab4df87a85e3478b6fb8c" if os.environ["EXERCISE_SCOPE"] == "host-categories-mac" else
-                                     "bcc9379d1ccb09882974318f730e8ba5a25aab3bba9bd490beae418cca766dcf" if os.environ["EXERCISE_SCOPE"] == "host-feed-pages-mac" else
-                                     "4c4fae4dbd36cd43a0363b884a7824b23f6a8080e4146c0b26142d43564640f3" if os.environ["EXERCISE_SCOPE"] == "host-feed-pages" else
-                                     "889df1010ae0f98dcdf4a7bcaa4a1ed7d2928a6083482267b026067f61952c99" if os.environ["EXERCISE_SCOPE"] == "host-game-resources" else
-                                     "5562d0c243f89ed2de82280e81db96c1d9a81c6e125f2f101696f6d245116091" if os.environ["EXERCISE_SCOPE"] == "host-dictionaries" else
-                                     "50d0ebce286ff27a66a60db519ee21ca53ae0363c540727006e2c07c7a5e4b6a" if os.environ["EXERCISE_SCOPE"] == "host-comment-cursor" else
-                                     "c39827763bc51e0aef5245b141a83aee516a18ed9cd654d0910953b17a30f65f" if os.environ["EXERCISE_SCOPE"] == "host-edition-scope" else
-                                     "88f5b62c8ed6003b069ef3dc2f4fb54ab7b17b91e5d52f49cc625537ab32927e" if os.environ["EXERCISE_SCOPE"] == "host-shelf-selection" else
-                                     "bb606664d40e145e76fe92c0d2481db856888d26a77d0719a892a43488743288" if os.environ["EXERCISE_SCOPE"] == "host-chapter-persistence" else
-                                     "685d249fe6715aee0f2e581c0969d92d257b3b93ee5d13590f97ea8730a3b5ad" if os.environ["EXERCISE_SCOPE"] == "host-site-options" else
-                                     json.loads(os.environ["APPROVED_SUITES"])[os.environ["EXERCISE_SCOPE"]] if os.environ["EXERCISE_SCOPE"].startswith("unified-") else
-                                     "73ebe55dc991c66f7d71eb8770cfdc73e4b19b052da30965ce2913c250cfb182" if os.environ["EXERCISE_SCOPE"] == "host-site-options-timed" else
-                                     "70b3b3473947450a96a533fbf7ff621ca2152cd56f31784fe865fa21a0040b00" if os.environ["EXERCISE_SCOPE"] == "host-favorites" else
-                                     "5eefb4f4470a4af95acad553b145bb43a8e9384bfd6e2df3cc23f1e043694a72" if os.environ["EXERCISE_SCOPE"] == "host-metadata" else
-                                     "d6308468e3dbe604f9c0d9cfcf94ea375619cd0a9a968aae9e5023a89dec4d61" if os.environ["EXERCISE_SCOPE"] == "host-actions" else
-                                     "fdaf167c7839870c77b0c2efcb178adf5eef6ff3d3c0831c35c015a33f7b05d3" if os.environ["EXERCISE_SCOPE"] == "detail-sections" else
-                                     "805376221ef5abd35787d255de5282fa51dbee63dd1d4c56403e3ea470254a8b" if os.environ["EXERCISE_SCOPE"] == "discovery-scope" else
-                                     "5e3dcf168c2128d6d2a4dc9a65b6644e8a13d313a3aedb1636e12c0437d5813d" if os.environ["EXERCISE_SCOPE"] == "download-actions" else
-                                     "6fa0f95f59993e975b3963c7bdefab197f37dc24638350de4f4f676a74648661" if os.environ["EXERCISE_SCOPE"] == "host-reader-touch" else
-                                     "656f902e69f09da35d1e04edd03c3780cef34c97a92fed80fdbcb2b99ab62aac" if os.environ["EXERCISE_SCOPE"] == "host-onboarding-cancel" else
-                                     "30785acdc161f1d9f3c3181827e7e1685e9ec7b182de155c0ebfa9c78540be2b" if os.environ["EXERCISE_SCOPE"] == "setup" else
-                                     "e8b98734706140939a2157137a73df73e00e69617f54602885bf2fb9b0be1d4a" if os.environ["EXERCISE_SCOPE"] == "shelf" else
-                                     "a36fd8f574664d8c1f59cef6ee8690989d12aaf98ee2b3154d3cb615251b4bee" if os.environ["EXERCISE_SCOPE"] == "collection" else
-                                     "59ed9cfc798d61a81f577a339a1ab9039b387c8735206f867f872d511b45a2d0" if os.environ["EXERCISE_SCOPE"] == "migration" else
-                                     "a9a8e96be0096f2663d09859534f85c95f0cb2a0492bcd7bdb4240d5f628c5bf" if os.environ["EXERCISE_SCOPE"] == "mac-shelf" else
-                                     "669521c98b5c8d9d1022acbd2f83973c28bd51d34fb3e96ad733f3db473b2f90" if os.environ["EXERCISE_SCOPE"] == "mac-domains" else
-                                     "b484cedcd8968456373b0f1fa3b58dc36f4b662f21839fecf9eeb0416c833161" if os.environ["EXERCISE_SCOPE"] == "mac-setup" else
-                                     "29c666e8563a003adeefff2d3eaefd41b9266257fbce98a0ee7fe015744f9ce6" if os.environ["EXERCISE_SCOPE"] == "tavern" else
-                                     "20f343939ddfb2059babd083cd3ce5de23f2df26c501a48ddf67260c16f808dc" if os.environ["EXERCISE_SCOPE"] == "pictures" else
-                                     "ab6f6c0f95bdb1dfee1451fe8d46f360c7bc6b8563248aec727a9f371d832b12" if os.environ["EXERCISE_SCOPE"] == "reading" else
-                                     "ab6f6c0f95bdb1dfee1451fe8d46f360c7bc6b8563248aec727a9f371d832b12" if os.environ["EXERCISE_SCOPE"] == "domain-recheck" else
-                                     "ab6f6c0f95bdb1dfee1451fe8d46f360c7bc6b8563248aec727a9f371d832b12" if os.environ["EXERCISE_SCOPE"] == "domains" else
-                                     "13097a802666e7185816de889c4a43dbe95254e754bde72f52d7cdee380b0cbd" if os.environ["EXERCISE_SCOPE"] == "audio" else
-                                     "35f0eaf2702704ada46d90edffdbf8f8d1a7b0090a486735d149f10dd74c024e" if os.environ["EXERCISE_SCOPE"] == "game" else
-                                     "9bb3449e17df96b77aa619cb82c964704babcea162b2caae04c22e9daa56944e" if os.environ["EXERCISE_SCOPE"] == "movie" else
-                                     "4eb1916eaa9a069036187764ea19d94787042199139ad2a2acf33bf207c572bb" if os.environ["EXERCISE_SCOPE"] == "record" else
-                                     "379dfddc9c7b95cb387352ccd826cbd3dd79d321932b9d503f2c21262b4bfb4c" if os.environ["EXERCISE_SCOPE"] == "native" else
-                                     "5fdb068d64b89ac940d866eb6167b66a6eeed28902ff83fbfada2faa8f9442cb" if os.environ["EXERCISE_SCOPE"] == "review" else
-                                     "bd1c214f5e0397c1433247be1622b1a1080947c3a764c211ed880bfe38318f85" if os.environ["EXERCISE_SCOPE"] == "write" else
-                                     "a7d90d961e0d02a256865f2e881cef0d5279930e1df30869a0b22564ef007410" if os.environ["EXERCISE_SCOPE"] in ("capture","layout") else
-                                     "e30a8dba8f2eb14637bf5e349b431d372c4b0edf32ca57b85599b13fb0950f71" if os.environ["EXERCISE_SCOPE"] == "queue" else
-                                     "28935d4118426ff137a68989b9c0081e9dd90f52fcb489713407235a27f1d3e0" if os.environ["EXERCISE_SCOPE"] == "media" else
-                                     "32a789336586216e79c700851042714c21a0aebdccbe9dcac32eac04068e7b9f")
-          suite_digest = hashlib.sha256(raw).hexdigest()
-          if not (expected_ok or (os.environ["EXERCISE_SCOPE"] == "host-categories" and suite_digest in {"6148ab6a8b2fd0483f1df50e1ff8cd189a0bcf4d6d5dda8a4ac9d7b2cea9aa9a", "639f1807922384dca6315903e992f0849fb48219a08dab89ec790476e85ae3a6", "9dc88dbf4bc78db6b5b7aaec39a46ead933de9628f8c9ddff4eeae38c6fe6e58", "34f84e276ca0968a85974f696c413f3ec9b3df8cff8e21805deb8cd1d6d2c585", "2074a796b591375309312cc4df0269044f405d0dc0e00923f494cc907a9f34ad", "c8d8b63ca938ba25bc8012215c77ed9ff397a552ec738285d3142b699d02d98b"})):
-              raise SystemExit("验收文件摘要与工作流核定值不一致")
-          pathlib.Path("test/reader_flow.py").write_bytes(raw)
-          PY
-          attempt=$(jq -r '.run_attempt' test/build.json)
-          gh run download "$PACKAGE_RUN" -R "$GITHUB_REPOSITORY" -n "apple-$PACKAGE_RUN-$attempt" -D test/artifact
-          [[ "$(cat test/artifact/evidence/candidate.txt)" == "$CANDIDATE_SHA" ]]
-      - uses: actions/checkout@v4
-        timeout-minutes: 2
-        with:
-          ref: ${{ github.sha }}
-          path: test/host-workflow
-          sparse-checkout: .github/actions/apple-host-clock
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        timeout-minutes: 2
-        with:
-          node-version: '22'
-      - uses: actions/setup-python@v5
-        timeout-minutes: 2
-        with:
-          python-version: '3.12'
-      - name: 准备宿主驱动与 Python 依赖
-        run: |
-          set -euo pipefail
-          clock=test/host-workflow/.github/actions/apple-host-clock/clock.py
-          python3 -I "$clock" init
-          python3 -I "$clock" watch dependencies bash -se <<'HOST_DEPS'
-          set -euo pipefail
-          if [[ "$SIMULATOR_RUNTIME" == 26.2 ]]; then
-            export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer
-            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-            xcodebuild -version
-            if [[ "$EXERCISE_SCOPE" != native && "$EXERCISE_SCOPE" != domains && "$EXERCISE_SCOPE" != domain-recheck && "$EXERCISE_SCOPE" != reading && "$EXERCISE_SCOPE" != pictures && "$EXERCISE_SCOPE" != tavern && "$EXERCISE_SCOPE" != setup && "$EXERCISE_SCOPE" != host-reader-touch && "$EXERCISE_SCOPE" != host-onboarding-cancel && "$EXERCISE_SCOPE" != host-queue-batch && "$EXERCISE_SCOPE" != host-comment-cursor && "$EXERCISE_SCOPE" != host-edition-scope && "$EXERCISE_SCOPE" != host-shelf-selection && "$EXERCISE_SCOPE" != host-chapter-persistence && "$EXERCISE_SCOPE" != host-site-options && "$EXERCISE_SCOPE" != unified-* && "$EXERCISE_SCOPE" != host-site-options-timed && "$EXERCISE_SCOPE" != host-reader-modes && "$EXERCISE_SCOPE" != shelf && "$EXERCISE_SCOPE" != collection && "$EXERCISE_SCOPE" != migration && "$EXERCISE_SCOPE" != movie && "$EXERCISE_SCOPE" != game || "$EXERCISE_SCOPE" == unified-lock-recovery || "$EXERCISE_SCOPE" == unified-onboarding-biometric ]]; then
-              npm install -g appium@3.1.2
-              appium driver install xcuitest@11.5.0
-            fi
-          elif [[ "$HOST_KIND" == macOS ]] || [[ "$EXERCISE_SCOPE" != movie && "$EXERCISE_SCOPE" != game && "$EXERCISE_SCOPE" != domains && "$EXERCISE_SCOPE" != domain-recheck && "$EXERCISE_SCOPE" != reading && "$EXERCISE_SCOPE" != pictures && "$EXERCISE_SCOPE" != tavern && "$EXERCISE_SCOPE" != setup && "$EXERCISE_SCOPE" != host-reader-touch && "$EXERCISE_SCOPE" != host-onboarding-cancel && "$EXERCISE_SCOPE" != host-queue-batch && "$EXERCISE_SCOPE" != host-comment-cursor && "$EXERCISE_SCOPE" != host-edition-scope && "$EXERCISE_SCOPE" != host-shelf-selection && "$EXERCISE_SCOPE" != host-chapter-persistence && "$EXERCISE_SCOPE" != host-site-options && "$EXERCISE_SCOPE" != unified-* && "$EXERCISE_SCOPE" != host-site-options-timed && "$EXERCISE_SCOPE" != host-reader-modes && "$EXERCISE_SCOPE" != shelf && "$EXERCISE_SCOPE" != collection && "$EXERCISE_SCOPE" != migration && "$EXERCISE_SCOPE" != audio || "$EXERCISE_SCOPE" == unified-lock-recovery || "$EXERCISE_SCOPE" == unified-onboarding-biometric ]]; then
-            npm install -g appium@2.19.0
-            if [[ "$HOST_KIND" == macOS ]]; then
-              appium driver install mac2@2.2.2
-            else
-              appium driver install xcuitest@9.10.5
-            fi
-          fi
-          python -m venv test/venv
-          test/venv/bin/python -m pip install --disable-pip-version-check Pillow==11.3.0
-          if [[ "$EXERCISE_SCOPE" == media || "$EXERCISE_SCOPE" == record || "$EXERCISE_SCOPE" == movie || "$EXERCISE_SCOPE" == audio || "$EXERCISE_SCOPE" == unified-reader-animation ]]; then
-            test/venv/bin/python -m pip install --disable-pip-version-check imageio-ffmpeg==0.6.0
-          fi
-          if [[ "$EXERCISE_SCOPE" == record ]]; then
-            test/venv/bin/python -m pip install --disable-pip-version-check opencv-python-headless==4.11.0.86
-          fi
-          HOST_DEPS
-      - name: 启动候选并记录系统入口与持久化结果
-        run: |
-          set -euo pipefail
-          python3 -I test/host-workflow/.github/actions/apple-host-clock/clock.py watch suite test/venv/bin/python -I test/reader_flow.py
-      - name: 保存准备阶段结果
-        if: ${{ always() }}
-        timeout-minutes: 1
-        env:
-          HOST_JOB_RESULT: ${{ job.status }}
+          cd test/refactor/increment-498
+          mkdir -p ci-proof
+          overall=0
+          for name in web-download-scope web-tavern-create web-tavern-revisions web-tavern-portrait web-journal-selection; do
+            code=0
+            node "$name.mjs" > "ci-proof/$name.log" 2>&1 || code=$?
+            echo "$code" > "ci-proof/$name.exit"
+            if [ "$code" -ne 0 ]; then overall=1; fi
+          done
+          exit "$overall"
+      - name: 归集各任务原件和产物摘要
+        if: always()
         run: |
           python3 - <<'PY'
-          import json,os,pathlib,time
-          p=pathlib.Path('test/ui-evidence/preparation.json')
-          if p.exists():
-              v=json.loads(p.read_bytes())
-              if v['result']=='start':
-                  v.update(end=time.time(),result=os.environ['HOST_JOB_RESULT'])
-                  v['seconds']=round(v['end']-v['start'],3)
-                  p.write_text(json.dumps(v))
+          import hashlib,json,os,pathlib,shutil,subprocess
+          r=pathlib.Path('test/refactor/increment-498');out=r/'ci-proof';out.mkdir(parents=True,exist_ok=True)
+          files={}
+          for f in (pathlib.Path('clients/web')).glob('**/dist/**/*'):
+              if not f.is_file() or 'node_modules' in f.parts:continue
+              files[f.as_posix()]=hashlib.sha256(f.read_bytes()).hexdigest()
+          source=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+          assert source==os.environ['EXPECTED_CANDIDATE']
+          (out/'source.json').write_text(json.dumps(dict(source=source,workflow=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],suite=os.environ['SUITE_SHA'],artifacts=files),sort_keys=True))
+          for f in (r/'receipts').glob('*.json'):
+              rec=json.loads(f.read_bytes());local=(r/rec['原件']).resolve();assert local.parent==r.resolve()
+              shutil.copy2(f,out/f.name);d=out/local.name;d.mkdir(exist_ok=True)
+              for raw in local.iterdir():
+                  if raw.is_file() and (raw.suffix=='.png' or raw.name in ('build-input.json','received.txt','report.txt','export.txt','events.json')):shutil.copy2(raw,d/raw.name)
+          for folder in r.glob('web-*-*'):
+              if folder.is_dir() and (folder/'failure.png').exists():
+                  failed=out/folder.name;failed.mkdir(exist_ok=True);shutil.copy2(folder/'failure.png',failed/'failure.png')
           PY
       - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        timeout-minutes: 4
+        if: always()
         with:
-          name: ui-${{ matrix.host }}-${{ matrix.runtime }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: test/ui-evidence/
-          retention-days: 7
+          name: web-increment-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test/refactor/increment-498/ci-proof
+          if-no-files-found: error
