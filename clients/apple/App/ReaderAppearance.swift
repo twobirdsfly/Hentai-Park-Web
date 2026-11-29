@@ -96,6 +96,23 @@ struct ReaderTaps: ViewModifier {
         var preferred = "auto"
         var report: ((Bool) -> Void)?
         private var revision = 0
+        private var geometryRejected = false
+        private var lastDenial: Bool?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if geometryRejected { reportGeometry() }
+        }
+
+        private func reportGeometry() {
+            guard let scene, let requestedOrientations else { return }
+            let orientation = scene.interfaceOrientation
+            let aligned = requestedOrientations == .landscape ? orientation.isLandscape : orientation.isPortrait
+            let denied = geometryRejected && (scene.traitCollection.userInterfaceIdiom != .phone || !aligned)
+            guard lastDenial != denied else { return }
+            lastDenial = denied
+            notify(denied, attempt: revision)
+        }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -110,17 +127,23 @@ struct ReaderTaps: ViewModifier {
             Self.owners.setObject(self, forKey: scene)
             revision += 1
             let attempt = revision
-            notify(false, attempt: attempt)
+            geometryRejected = false
+            lastDenial = nil
+            reportGeometry()
             if #available(iOS 16, *) {
                 invalidate()
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: next)) { [weak self] _ in
-                    self?.notify(true, attempt: attempt)
+                    guard let self, self.revision == attempt else { return }
+                    self.geometryRejected = true
+                    self.reportGeometry()
                 }
             } else { UIViewController.attemptRotationToDeviceOrientation() }
         }
         func release() {
             guard let scene, Self.owners.object(forKey: scene) === self else { requestedOrientations = nil; return }
             Self.owners.removeObject(forKey: scene);requestedOrientations = nil;revision += 1
+            geometryRejected = false
+            lastDenial = nil
             notify(false, attempt: revision)
             if #available(iOS 16, *) {
                 invalidate()

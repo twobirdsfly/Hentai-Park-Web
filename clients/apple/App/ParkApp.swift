@@ -832,19 +832,32 @@ private enum LibraryDestination {
             steps[UIKeyCommand.inputDownArrow] = 1
         }
         target.advance = advance
-        target.steps = steps.filter { canAdvance($0.value) }
+        target.updateCommands(steps.filter { canAdvance($0.value) })
     }
 
     final class Target: UIView {
-        var steps: [String: Int32] = [:]
+        private var steps: [String: Int32] = [:]
         var advance: ((Int32) -> Void)?
         override var canBecomeFirstResponder: Bool { true }
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
 
+        func updateCommands(_ commands: [String: Int32]) {
+            guard commands != steps else { return }
+            steps = commands
+            restoreReaderFocus()
+        }
+
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            guard window != nil else { return }
-            becomeFirstResponder()
+            restoreReaderFocus()
+        }
+
+        private func restoreReaderFocus() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window?.isKeyWindow == true, !self.steps.isEmpty,
+                      !self.isFirstResponder else { return }
+                self.becomeFirstResponder()
+            }
         }
 
         override var keyCommands: [UIKeyCommand]? {
@@ -980,6 +993,7 @@ private enum LibraryDestination {
             } else if readingSettings?.effective == .vertical, let images, count > 0 {
                 ComicPageStrip(session: session, images: images, appearance: appearance, count: count, initial: current, jump: scrollTarget, tr: tr,
                                original: { originalSelection = OriginalSelection(id: $0) }) { index in
+                    if let requested, scrollTarget != nil, index != requested { return }
                     if current != index && requested != index { turn(index, scroll: false) }
                 }.background(readerBackground)
                 .modifier(ReaderTaps(tap: tapped, doubleTap: magnify))
@@ -1065,10 +1079,10 @@ private enum LibraryDestination {
         #if os(iOS)
         .statusBar(hidden: !controlsVisible)
         .background {
-            if phase == .active, !busy, !obscured, originalSelection == nil, !showAppearance, zoomAnchor == nil {
+            if phase == .active, !obscured, originalSelection == nil, !showAppearance, zoomAnchor == nil {
                 ReaderHardwareKeys(rtl: readingSettings?.effective == .rightToLeft,
                                    vertical: readingSettings?.effective == .vertical,
-                                   canAdvance: canAdvance, advance: { advance($0) })
+                                   canAdvance: { !busy && canAdvance($0) }, advance: { advance($0) })
             }
         }
         .background(ReaderSceneOrientation(preference: obscured ? "auto" : orientationBeforeAppearance ?? appearance?.orientation ?? "auto") { orientationDenied = $0 })
@@ -1248,17 +1262,10 @@ private enum LibraryDestination {
     }
 }
 
-private struct ComicRowBounds: PreferenceKey {
-    static var defaultValue: [Int32: Anchor<CGRect>] { [:] }
-    static func reduce(value: inout [Int32: Anchor<CGRect>], nextValue: () -> [Int32: Anchor<CGRect>]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
-    }
-}
-
-private struct VisibleComicRows: PreferenceKey {
-    static var defaultValue: [Int32: CGFloat] { [:] }
-    static func reduce(value: inout [Int32: CGFloat], nextValue: () -> [Int32: CGFloat]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+private struct ComicContentTop: PreferenceKey {
+    static var defaultValue: CGFloat? { nil }
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+        if let next = nextValue() { value = next }
     }
 }
 
@@ -1275,26 +1282,36 @@ private struct VisibleComicRows: PreferenceKey {
     @State private var initialized = false
     @State private var aligningTo: Int32?
 
-    private static func visibleRow(_ rows: [Int32: CGFloat], in frame: CGRect, waitingFor target: Int32?) -> Int32? {
-        guard frame.height > 0 else { return nil }
-        let center = frame.midY
+    @State private var lastTop: CGFloat?
+    @Namespace private var viewport
+    private var gap: CGFloat { CGFloat(appearance?.gap ?? 0) }
+
+    private static func visiblePage(top: CGFloat, height: CGFloat, gap: CGFloat,
+                                    count: Int32, waitingFor target: Int32?) -> Int32? {
+        let stride = height + gap
+        guard height > 0, stride > 0, top.isFinite, count > 0 else { return nil }
         if let target {
-            // 恢复或键盘定位经过滚动过渡帧，只有目标页已经对齐才接受新的可见页。
-            guard let y = rows[target], abs(y - center) <= 2 else { return nil }
+            guard abs(top + CGFloat(target) * stride) <= 2 else { return nil }
             return target
         }
-        return rows.filter { abs($0.value - center) <= frame.height / 2 + 1 }
-            .min { a, b in
-                let da = abs(a.value - center), db = abs(b.value - center)
-                return da == db ? a.key < b.key : da < db
-            }?.key
+        let offset = min(max(-top / stride, 0), CGFloat(count - 1))
+        return Int32(offset.rounded())
+    }
+
+    private func align(_ page: Int32, height: CGFloat, using reader: ScrollViewProxy) {
+        if let lastTop {
+            aligningTo = abs(lastTop + CGFloat(page) * (height + gap)) <= 2 ? nil : page
+        } else {
+            aligningTo = page == 0 ? nil : page
+        }
+        reader.scrollTo(Int(page), anchor: .center)
     }
 
     var body: some View {
         GeometryReader { area in
             ScrollViewReader { reader in
                 ScrollView {
-                    LazyVStack(spacing: CGFloat(appearance?.gap ?? 0)) {
+                    LazyVStack(spacing: gap) {
                         ForEach(0..<Int(count), id: \.self) { n in
                             ComicStripImage(session: session, chapter: images, index: Int32(n), tr: tr, appearance: appearance)
                                 .frame(width: area.size.width, height: area.size.height)
@@ -1302,32 +1319,35 @@ private struct VisibleComicRows: PreferenceKey {
                                 .contentShape(Rectangle()).contextMenu {
                                     Button(tr("第 {value0} 页").replacingOccurrences(of: "{value0}", with: String(n + 1))) { original(Int32(n)) }
                                 }
-                                .anchorPreference(key: ComicRowBounds.self, value: .bounds) { [Int32(n): $0] }
                         }
                     }
+                    .background(GeometryReader { content in
+                        Color.clear.preference(key: ComicContentTop.self,
+                                               value: content.frame(in: .named(viewport)).minY)
+                    })
                 }
-                .overlayPreferenceValue(ComicRowBounds.self) { anchors in
-                    GeometryReader { viewport in
-                        Color.clear.preference(key: VisibleComicRows.self, value: anchors.mapValues { viewport[$0].midY })
-                    }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
+                .coordinateSpace(name: viewport)
                 .accessibilityIdentifier("reader-scroll-viewport")
                 .onAppear {
-                    aligningTo = initial
                     initialized = true
-                    reader.scrollTo(Int(initial), anchor: .center)
+                    align(initial, height: area.size.height, using: reader)
                 }
                 .onChange(of: jump) { value in
                     if let value {
-                        aligningTo = value
-                        reader.scrollTo(Int(value), anchor: .center)
+                        align(value, height: area.size.height, using: reader)
                     }
                 }
-                .onPreferenceChange(VisibleComicRows.self) { rows in
-                    guard initialized, let page = Self.visibleRow(rows, in: CGRect(origin: .zero, size: area.size),
-                                                                  waitingFor: aligningTo) else { return }
+                .onChange(of: area.size) { _ in
+                    align(aligningTo ?? jump ?? initial, height: area.size.height, using: reader)
+                }
+                .onChange(of: gap) { _ in
+                    align(aligningTo ?? jump ?? initial, height: area.size.height, using: reader)
+                }
+                .onPreferenceChange(ComicContentTop.self) { top in
+                    lastTop = top
+                    guard initialized, let top,
+                          let page = Self.visiblePage(top: top, height: area.size.height, gap: gap,
+                                                      count: count, waitingFor: aligningTo) else { return }
                     aligningTo = nil
                     visible(page)
                 }
