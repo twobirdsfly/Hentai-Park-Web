@@ -32,7 +32,9 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           rustup target add x86_64-linux-android
-          sdkmanager 'platforms;android-36' 'ndk;28.2.13676358'
+          sdk="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
+          test -x "$sdk"
+          "$sdk" 'platforms;android-36' 'ndk;28.2.13676358'
           npm install --global pnpm@10.33.2
           pnpm --dir clients/web install --frozen-lockfile
           gradle -p clients/android :app:assembleDebug -PparkAbis=x86_64 --max-workers=2 --no-daemon
@@ -82,7 +84,10 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE"
           sudo chmod a+rw /dev/kvm
-          sdkmanager 'system-images;android-35;google_apis;x86_64' 'emulator' 'platform-tools'
+          sdk="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
+          test -x "$sdk"
+          export PATH="$(dirname "$sdk"):$ANDROID_HOME/platform-tools:$PATH"
+          "$sdk" 'system-images;android-35;google_apis;x86_64' 'emulator' 'platform-tools'
           name=Increment-Phone
           profile=pixel_5
           if [ "$INCREMENT_DEVICE" = tablet ]; then name=Increment-Tablet; profile=pixel_c; fi
