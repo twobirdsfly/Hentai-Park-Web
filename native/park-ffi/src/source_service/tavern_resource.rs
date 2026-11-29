@@ -76,11 +76,7 @@ impl SourceTavernResource {
         let db = store.lock()?;
         Ok(park_storage::tavern::resource_sessions(&db, &self.uid)?
             .into_iter()
-            .map(|e| TavernEntry {
-                id: e.id,
-                kind: e.kind,
-                title: e.title,
-            })
+            .map(TavernEntry::from)
             .collect())
     }
     pub fn start_chat(
