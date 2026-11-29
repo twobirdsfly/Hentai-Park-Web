@@ -910,6 +910,11 @@ export const api = {
       body: JSON.stringify({ eventIds, requestKey: requestKey() }),
     }),
   settings: () => sharedGet<{ settings: Record<string, unknown>; version: number }>('/api/v1/settings'),
+  editSearchHistory: (scope: string[], operation: 'remember' | 'remove' | 'clear', term?: string) =>
+    request<{changed: boolean}>('/api/v1/settings/search-history', {
+      method: 'POST',
+      body: JSON.stringify({scope, operation, term, requestKey: requestKey()}),
+    }),
   updateSettings: (settings: Record<string, unknown>, version?: number) =>
     request<{ settings: Record<string, unknown>; version: number }>('/api/v1/settings', {
       method: 'PATCH',

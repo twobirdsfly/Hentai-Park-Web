@@ -3,6 +3,7 @@ import { api } from '../api.js';
 import { navigateClick, searchSelectionQuery } from '../app/app-context.js';
 import { NavigationIcon } from '../browse-ui.js';
 import { t } from '../i18n.js';
+import { errorMessage } from '../page-ui.js';
 import { useSharedState } from '../native.js';
 import { usePreferences } from '../preferences.js';
 import { SearchTools } from '../search-tools.js';
@@ -49,15 +50,24 @@ export function SearchBox({
     setValue(initial);
   }, [initial, scope, source, view]);
 
-  const historyItems = Array.isArray(prefs.settings.searchHistory)
-    ? (prefs.settings.searchHistory as unknown[]).filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))
-    : [];
+  const [feedback, setFeedback] = useState('');
+  const category = new URLSearchParams(window.location.search).get('category');
+  const historyScope = source ? ['source', source] : category ? ['domain', category] : ['all'];
+  const bucket = JSON.stringify(historyScope);
+  const buckets = prefs.settings.searchHistories as Record<string, unknown> | undefined;
+  const current = buckets?.[bucket];
+  const legacy = historyScope[0] === 'all' ? prefs.settings.searchHistory : [];
+  const historyItems = [...new Set([...(Array.isArray(current) ? current : []), ...(Array.isArray(legacy) ? legacy : [])]
+    .filter((word): word is string => typeof word === 'string').map(word => word.trim()).filter(Boolean))].slice(0, 30);
+  const editHistory = (operation: 'remember' | 'remove' | 'clear', term?: string) => {
+    setFeedback('');
+    void api.editSearchHistory(historyScope, operation, term).catch(reason => setFeedback(errorMessage(reason)));
+  };
 
   const recordHistory = (term: string) => {
     const clean = term.trim();
     if (!clean || shared.incognito) return;
-    const next = [clean, ...historyItems.filter((item) => item !== clean)].slice(0, 20);
-    void prefs.save({ searchHistory: next });
+    editHistory('remember', clean);
     try {
       sessionStorage.setItem('hp-last-search', JSON.stringify({ q: clean, scope, source, view, filters }));
     } catch {
@@ -151,9 +161,10 @@ export function SearchBox({
         <input
           value={value}
           onFocus={() => setFocused(true)}
+          onClick={() => setFocused(true)}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
-          onChange={(event) => setValue(event.target.value)}
+          onChange={(event) => { setValue(event.target.value); setFocused(true); }}
           placeholder={t('搜索作品、标签或番号')}
           aria-label={t('搜索关键词')}
           autoComplete="off"
@@ -165,6 +176,7 @@ export function SearchBox({
             aria-label={t('清除输入')}
             onClick={() => {
               setValue('');
+              setFocused(true);
               setSuggestions([]);
               setResolved([]);
             }}
@@ -172,6 +184,14 @@ export function SearchBox({
             ×
           </button>
         ) : null}
+        <button type="button" className="chip ghost-button" onClick={async () => {
+          try {
+            const text = (await navigator.clipboard.readText()).trim();
+            if (!text) { setFeedback(t('剪贴板没有可粘贴的文字')); return; }
+            setValue(text);
+            commitSearch(text);
+          } catch { setFeedback(t('无法读取剪贴板，请重试或使用系统粘贴菜单')); }
+        }}>{t('粘贴')}</button>
         <button className="primary-link" type="submit">
           {t('搜索')}
         </button>
@@ -198,6 +218,7 @@ export function SearchBox({
         />
       </form>
 
+      {feedback && <p role="status">{feedback}</p>}
       {showDropdown ? (
         <div className="search-combobox-dropdown" role="listbox" aria-label={t('搜索建议')}>
           {resolved.map((item, idx) =>
@@ -226,16 +247,18 @@ export function SearchBox({
                 <button
                   type="button"
                   className="chip ghost-button"
-                  onClick={() => void prefs.save({ searchHistory: [] })}
+                  onClick={() => editHistory('clear')}
                 >
                   {t('清空')}
                 </button>
               </div>
               <div className="tag-row" style={{ margin: 0 }}>
                 {historyItems.map((term) => (
-                  <button key={term} type="button" className="chip" onClick={() => commitSearch(term)}>
-                    {term}
-                  </button>
+                  <span key={term} className="search-history-entry">
+                    <button type="button" className="chip" onClick={() => commitSearch(term)}>{term}</button>
+                    <button type="button" className="chip ghost-button" aria-label={t('删除') + ' ' + term}
+                      onClick={() => editHistory('remove', term)}>×</button>
+                  </span>
                 ))}
               </div>
             </section>

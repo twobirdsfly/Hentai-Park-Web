@@ -711,6 +711,48 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
           for (const row of rows) merged[String(row.key)] = JSON.parse(String(row.value_json));
           return merged;
         };
+        router.post('/settings/search-history', async (request, reply) => {
+            const body = bodyObject(request.body);
+            const scope = body.scope;
+            if (!Array.isArray(scope) || !(scope.length === 1 && scope[0] === 'all' ||
+                scope.length === 2 && ['domain', 'source'].includes(scope[0]) &&
+                typeof scope[1] === 'string' && scope[1].trim() && scope[1].length <= 256)) throw bad('Invalid search scope');
+            const operation = body.operation;
+            if (operation !== 'remember' && operation !== 'remove' && operation !== 'clear') throw bad('Invalid history operation');
+            const term = typeof body.term === 'string' ? body.term.trim() : '';
+            if (operation !== 'clear' && (!term || term.length > 4096)) throw bad('Invalid search term');
+            return idempotent(db, request, reply, 'settings.search-history', body, {scope, operation, term}, () => {
+                if (operation === 'remember' && readSetting('incognito') === true) return {changed:false};
+                const stored = readSetting('searchHistories') ?? {};
+                if (typeof stored !== 'object' || Array.isArray(stored)) throw bad('Invalid stored search history');
+                const buckets = {...stored};
+                const all = JSON.stringify(['all']);
+                const key = JSON.stringify(scope);
+                const strings = (items:unknown): string[] => {
+                    if (items === undefined) return [];
+                    if (!Array.isArray(items) || items.some(word => typeof word !== 'string')) throw bad('Invalid stored search entries');
+                    return items as string[];
+                };
+                const legacy = readSetting('searchHistory');
+                if (legacy !== undefined) {
+                    buckets[all] = [...new Set([...strings(buckets[all]), ...strings(legacy)].map(word => word.trim()).filter(Boolean))].slice(0, 30);
+                }
+                const before = strings(buckets[key]);
+                const after = operation === 'clear' ? [] : before.filter(word => word !== term);
+                if (operation === 'remember') after.unshift(term);
+                if (after.length) buckets[key] = after.slice(0,30);
+                else delete buckets[key];
+                if (legacy === undefined && JSON.stringify(stored) === JSON.stringify(buckets)) return {changed:false};
+                const version = Number(readSetting('__version') ?? 0) + 1;
+                const now = new Date().toISOString();
+                const upsert = db.db.prepare('INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at');
+                upsert.run('searchHistories', JSON.stringify(buckets), now);
+                db.db.prepare('DELETE FROM app_settings WHERE key=?').run('searchHistory');
+                upsert.run('__version', JSON.stringify(version), now);
+                appendEvent(db,'account.updated','account','app',{keys:['searchHistories','searchHistory'],version});
+                return {changed:true};
+            });
+        });
         router.get('/settings', async (request) => { const versionRow = db.db.prepare("SELECT value_json FROM app_settings WHERE key='__version'").get() as Row | undefined; return { settings: readMergedSettings(), version: versionRow ? Number(JSON.parse(String(versionRow.value_json))) : 0, requestId: request.id }; });
         router.patch('/settings', async (request, reply) => { const body = bodyObject(request.body); const supplied = body.settings === undefined ? Object.fromEntries(Object.entries(body).filter(([key]) => !['requestKey', 'version'].includes(key))) : body.settings; if (!supplied || typeof supplied !== 'object' || Array.isArray(supplied) || Object.keys(supplied as Row).length > 128)
             throw bad('settings is invalid'); jsonValue(supplied, 'settings', 256000); const suppliedSettings = supplied as Row;if(Array.isArray(suppliedSettings.blockedAuthors)){const previous=readSetting('blockedAuthorWorks'),links={...(previous&&typeof previous==='object'?previous as Row:{}),...(suppliedSettings.blockedAuthorWorks&&typeof suppliedSettings.blockedAuthorWorks==='object'?suppliedSettings.blockedAuthorWorks as Row:{})};for(const author of suppliedSettings.blockedAuthors){if(typeof author!=='string')continue;const known=db.db.prepare('SELECT * FROM works').all().map(row=>mapWork(row as Row)).filter(work=>isWorkBlocked(work,{blockedAuthors:[author]})).map(work=>String(work.source)+':'+String(work.workId));links[author]=[...new Set([...(Array.isArray(links[author])?links[author] as string[]:[]),...known])];}suppliedSettings.blockedAuthorWorks=links;}try{validatePreferences(suppliedSettings);}catch{throw bad('settings is invalid');}for(const key of ['homeSourceOrder','homeHiddenSources']){const value=suppliedSettings[key];if(value!==undefined&&(!Array.isArray(value)||value.length>1000||value.some(item=>typeof item!=='string'||!item.trim()||item.length>256||CONTROL.test(item))||new Set(value).size!==value.length))throw bad(key+' is invalid');}for(const key of ['siteConcurrency','taskConcurrency','pageConcurrency'])if(suppliedSettings[key]!==undefined)integer(suppliedSettings[key],key,1,16);if(suppliedSettings.subscriptionIntervalMs!==undefined)integer(suppliedSettings.subscriptionIntervalMs,'subscriptionIntervalMs',60000,86400000);if(suppliedSettings.language!==undefined&&!['','zh-Hans','zh-Hant','en','ja','ko','es','ru','ar'].includes(String(suppliedSettings.language)))throw bad('language is invalid');if(suppliedSettings.novelSpeechRate!==undefined&&(typeof suppliedSettings.novelSpeechRate!=='number'||!Number.isFinite(suppliedSettings.novelSpeechRate)||suppliedSettings.novelSpeechRate<0.5||suppliedSettings.novelSpeechRate>2))throw bad('novelSpeechRate is invalid');for(const key of ['blockedAuthors','blockedWorks'])if(suppliedSettings[key]!==undefined&&(!Array.isArray(suppliedSettings[key])||(suppliedSettings[key] as unknown[]).length>1000||(suppliedSettings[key] as unknown[]).some(value=>typeof value!=='string'||!value.trim()||value.length>1024||CONTROL.test(value))))throw bad(key+' is invalid');if(suppliedSettings.blockedWords!==undefined&&(!Array.isArray(suppliedSettings.blockedWords)||suppliedSettings.blockedWords.length>1000||suppliedSettings.blockedWords.some(word=>typeof word!=='string'||word.length>256||CONTROL.test(word))))throw bad('blockedWords is invalid');if(Array.isArray(suppliedSettings.blockedWords))for(const word of suppliedSettings.blockedWords){try{parseBlockRule(String(word));}catch{throw bad('blockedWords is invalid');}}for(const key of ['incognito','coverBlur','notificationsEnabled','contentTranslationEnabled','hidePreviews','subscriptionsEnabled'])if(suppliedSettings[key]!==undefined&&typeof suppliedSettings[key]!=='boolean')throw bad(key+' is invalid');if(suppliedSettings.theme!==undefined&&!['light','dark','system'].includes(String(suppliedSettings.theme)))throw bad('theme is invalid'); if (suppliedSettings.ageConfirmed !== undefined && typeof suppliedSettings.ageConfirmed !== 'boolean')

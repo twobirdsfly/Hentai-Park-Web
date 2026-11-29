@@ -546,7 +546,7 @@ html input[type=checkbox],html input[type=radio] { accent-color:var(--control-ac
  .novel-mobile-status > :last-child { flex-shrink:0; }
 }
 
-.novel-autoscroll-stop { position:fixed; inset-inline-end:24px; bottom:24px; z-index:8; }
+.novel-autoscroll-stop { position:fixed; inset-inline-end:24px; bottom:calc(76px + env(safe-area-inset-bottom)); z-index:34; }
 
 @media(max-width:839px){
  .mobile-reading-shell .image-reader-viewport:not([data-layout="scroll"]) { max-height:100dvh; min-height:100dvh; display:grid; align-items:center; }

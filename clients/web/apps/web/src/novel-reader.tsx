@@ -404,14 +404,20 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
     }
     let frame = 0;
     let last = 0;
+    let remainder = 0;
     const tick = (time: number) => {
       if (!document.hidden) {
         if (last) {
           manualScroll.current = true;
-          window.scrollBy(0, (Number(p.novelAutoScroll) * Math.min(time - last, 100)) / 1000);
+          remainder += Number(p.novelAutoScroll) * Math.min(time - last, 100) / 1000;
+          const pixels = Math.floor(remainder);
+          if (pixels > 0) {
+            window.scrollBy({top: pixels, behavior: 'instant'});
+            remainder -= pixels;
+          }
         }
         last = time;
-        if ((root.current?.getBoundingClientRect().bottom ?? Infinity) < innerHeight) {
+        if ((root.current?.getBoundingClientRect().bottom ?? Infinity) <= innerHeight + 1) {
           setAuto(false);
           return;
         }
