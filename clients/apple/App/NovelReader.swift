@@ -11,10 +11,18 @@ private struct NovelPage {
   let lineHeight: CGFloat
   let ascent: CGFloat
 
-  init(text: NSString, cursor: Int, box: CGSize, fontSize: CGFloat, backwards: Bool = false) {
-    let font = CTFontCreateWithName("TimesNewRomanPSMT" as CFString, fontSize, nil)
+  init(text: NSString, cursor: Int, box: CGSize, fontSize: CGFloat, style: NovelPreferences?, backwards: Bool = false) {
+    let base: CTFont
+    switch style?.novelFont {
+    case "system": base = CTFontCreateUIFontForLanguage(.system, fontSize, nil)
+      ?? CTFontCreateWithName("Helvetica" as CFString, fontSize, nil)
+    case "monospace": base = CTFontCreateWithName("Menlo-Regular" as CFString, fontSize, nil)
+    default: base = CTFontCreateWithName("TimesNewRomanPSMT" as CFString, fontSize, nil)
+    }
+    let font = style?.novelBold == true
+      ? CTFontCreateCopyWithSymbolicTraits(base, fontSize, nil, .traitBold, .traitBold) ?? base : base
     ascent = CTFontGetAscent(font)
-    lineHeight = max(fontSize * 1.5, ascent + CTFontGetDescent(font) + CTFontGetLeading(font))
+    lineHeight = max(fontSize * CGFloat(min(2.8,max(1.2,style?.novelLineHeight ?? 1.5))), ascent + CTFontGetDescent(font) + CTFontGetLeading(font))
     let rows = max(1, Int(box.height / lineHeight))
     let width = max(1, box.width)
     var start = backwards ? max(0, cursor - 16000) : cursor
@@ -28,6 +36,7 @@ private struct NovelPage {
     let attributes: [NSAttributedString.Key: Any] = [
       NSAttributedString.Key(kCTFontAttributeName as String): font,
       NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true,
+      NSAttributedString.Key(kCTKernAttributeName as String): min(4,max(0,style?.novelLetterSpacing ?? 0)),
     ]
     let setter = CTTypesetterCreateWithAttributedString(
       NSAttributedString(string: section, attributes: attributes) as CFAttributedString)
@@ -39,7 +48,11 @@ private struct NovelPage {
       let length = count > 0 ? count : (isLow(start + index + 1) ? 2 : 1)
       starts.append(start + index)
       if !backwards {
-        drawn.append(CTTypesetterCreateLine(setter, CFRange(location: index, length: length)))
+        let line = CTTypesetterCreateLine(setter, CFRange(location: index, length: length))
+        let stop = start + index + length
+        let midParagraph = stop < text.length && text.character(at: stop-1) != 10 && text.character(at: stop) != 10
+        drawn.append(style?.novelJustify == true && midParagraph
+          ? CTLineCreateJustifiedLine(line, 1, Double(width)) ?? line : line)
       }
       index += length
     }
@@ -96,13 +109,14 @@ private enum NovelFailure {
   case load
   case mode(NovelTextMode)
   case font(Double)
+  case style(NovelStyleChange)
   case page(Int32, Int32?)
   case speech
 
   var message: String {
     switch self {
     case .load, .mode: return "加载失败"
-    case .font, .page: return "保存失败，请重试"
+    case .font, .style, .page: return "保存失败，请重试"
     case .speech: return "媒体播放失败"
     }
   }
@@ -126,6 +140,7 @@ private enum NovelFailure {
   @State private var updated: Int64 = 0
   @State private var mode: NovelTextMode = .original
   @State private var fontSize = 22.0
+  @State private var style: NovelPreferences?
   @State private var viewport: CGSize = .zero
   @ScaledMetric(relativeTo: .body) private var fontScale: CGFloat = 1
   @State private var notes = false
@@ -152,6 +167,22 @@ private enum NovelFailure {
         Spacer()
         if let document, view != nil {
           Menu(tr("阅读设置")) {
+            Menu(tr("字体")) {
+              ForEach(["system","serif","monospace"],id: \.self) { family in
+                Button(tr(family == "system" ? "系统字体" : family == "serif" ? "衬线字体" : "等宽字体")) { updateStyle(.family(family)) }
+              }
+            }
+            Toggle(tr("粗体"),isOn: Binding(get: { style?.novelBold ?? false },set: { updateStyle(.bold($0)) }))
+            Toggle(tr("两端对齐"),isOn: Binding(get: { style?.novelJustify ?? false },set: { updateStyle(.justify($0)) }))
+            Menu(tr("字距")) {
+              ForEach(0...4,id: \.self) { n in Button(String(n)) { updateStyle(.spacing(Double(n))) } }
+            }
+            Menu(tr("行距")) {
+              ForEach([1.2,1.5,1.8,2.0,2.3,2.8],id: \.self) { n in Button(String(n)) { updateStyle(.leading(n)) } }
+            }
+            Menu(tr("页边距")) {
+              ForEach([8,12,16,20,24,32,40,48],id: \.self) { n in Button(String(n)) { updateStyle(.margin(Double(n))) } }
+            }
             Button(tr("书签与标注")) { notes = true }
             if !document.translation.isEmpty {
               ForEach(modes.indices, id: \.self) { i in
@@ -173,7 +204,7 @@ private enum NovelFailure {
       }
       if let view {
         let font = CGFloat(fontSize) * fontScale
-        let page = NovelPage(text: text, cursor: Int(cursor), box: viewport, fontSize: font)
+        let page = NovelPage(text: text, cursor: Int(cursor), box: viewport, fontSize: font, style: style)
         let canAdvance = viewport.width > 0 && viewport.height > 0 && pending == nil
           && page.next > Int(cursor) && page.next < text.length
         VStack(spacing: 0) {
@@ -211,7 +242,7 @@ private enum NovelFailure {
           HStack {
             Button(tr("上一页")) {
               let previous = NovelPage(
-                text: text, cursor: Int(cursor), box: viewport, fontSize: font, backwards: true)
+                text: text, cursor: Int(cursor), box: viewport, fontSize: font, style: style, backwards: true)
               jump(view.source(offset: Int32(previous.next)), display: Int32(previous.next))
             }.disabled(cursor <= 0 || pending != nil || viewport == .zero)
             Spacer()
@@ -226,7 +257,8 @@ private enum NovelFailure {
         ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
       }
     }
-    .padding()
+    .padding(.vertical)
+    .padding(.horizontal,CGFloat(min(48,max(8,style?.novelMargin ?? 16))))
     .task(id: retry) { await load() }
     .onDisappear {
       pending?.cancel()
@@ -286,6 +318,7 @@ private enum NovelFailure {
     case .load: retry += 1
     case .mode(let mode): switchMode(mode)
     case .font(let value): resize(to: value)
+    case .style(let value): updateStyle(value)
     case .page(let position, let display): jump(position, display: display)
     case .speech: speak()
     }
@@ -304,6 +337,7 @@ private enum NovelFailure {
       let saved = try await session.read(key)
       try Task.checkCancellation()
       fontSize = min(42, max(12, settings.novelFontSize ?? 22))
+      style = settings
       sourcePosition = Int32(
         clamping: saved?.pageIndex ?? (work.historyChapter == key.chapterId ? work.historyPage : 0))
       updated = saved?.pageUpdatedMs ?? 0
@@ -338,6 +372,17 @@ private enum NovelFailure {
         fontSize = value
         error = nil
       } catch { if !Task.isCancelled { self.error = .font(value) } }
+    }
+  }
+
+  private func updateStyle(_ change: NovelStyleChange) {
+    guard pending == nil else { return }
+    pending = Task {
+      defer { pending = nil }
+      do {
+        style = try await session.setNovelStyle(change)
+        error = nil
+      } catch { if !Task.isCancelled { self.error = .style(change) } }
     }
   }
 

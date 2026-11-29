@@ -226,7 +226,30 @@ extension ComicAppearance {
 
 public struct NovelPreferences: Decodable, Sendable {
     public let novelFontSize: Double?
+    public let novelFont: String?
+    public let novelBold: Bool?
+    public let novelJustify: Bool?
+    public let novelLetterSpacing: Double?
+    public let novelLineHeight: Double?
+    public let novelMargin: Double?
     public let translateEngine: String?
+}
+
+public enum NovelStyleChange: Sendable {
+    case family(String), bold(Bool), justify(Bool), spacing(Double), leading(Double), margin(Double)
+
+    fileprivate func value() throws -> (String, String) {
+        switch self {
+        case let .family(v) where ["serif", "system", "monospace"].contains(v):
+            return ("novelFont", String(decoding: try JSONEncoder().encode(v), as: UTF8.self))
+        case let .bold(v): return ("novelBold", String(v))
+        case let .justify(v): return ("novelJustify", String(v))
+        case let .spacing(v) where (0...4).contains(v): return ("novelLetterSpacing", String(v))
+        case let .leading(v) where (1.2...2.8).contains(v): return ("novelLineHeight", String(v))
+        case let .margin(v) where (8...48).contains(v): return ("novelMargin", String(v))
+        default: throw CocoaError(.coderInvalidValue)
+        }
+    }
 }
 
 /// 页面或窗口拥有一个会话。核心调用不占主线程，关闭会话会等待已接受的调用退出。
@@ -597,6 +620,12 @@ public actor ProgressSession {
     public func setNovelFontSize(_ size: Double) async throws {
         guard size.isFinite, (12...42).contains(size) else { throw CocoaError(.fileWriteUnknown) }
         try await run { store, _ in try store.savePreference(name: "novelFontSize", json: String(size)) }
+    }
+
+    public func setNovelStyle(_ change: NovelStyleChange) async throws -> NovelPreferences {
+        let (name, json) = try change.value()
+        try await run { store, _ in try store.savePreference(name: name, json: json) }
+        return try await novelSettings()
     }
 
     public func pageImage(_ images: ChapterImages, index: Int32, crop: Bool = false) async throws -> PageImage {
