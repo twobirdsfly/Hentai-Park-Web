@@ -797,7 +797,8 @@ private enum LibraryDestination {
                 Text(access.tr("站点加载失败，请重试"))
             } else if work.media == "novel" {
                 NovelReader(session: session, key: key, work: work, incognito: access.privacy?.incognito == true,
-                             locale: access.locale, showBack: showBack, tr: access.tr, back: leaveChapter, library:online).id(key)
+                             locale: access.locale, showBack: showBack, tr: access.tr, back: leaveChapter, library:online,
+                             changeChapter: { destination = .chapter($0) }).id(key)
             } else if work.media == "voice", let online {
                 StoredVoiceReader(session: session, library: online, key: key,
                     title: work.chapters.first { $0.id == key.chapterId }?.title ?? work.title,

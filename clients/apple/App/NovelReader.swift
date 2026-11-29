@@ -155,6 +155,10 @@ private enum NovelFailure {
   let tr: (String) -> String
   let back: () -> Void
   var library: SourceLibrary? = nil
+  var changeChapter: ((ChapterKey) -> Void)?
+  @State private var showingDirectory = false
+  @State private var chapterFilter = ""
+  @State private var descending = false
   @State private var document: NovelDocument?
   @State private var view: NovelPresentation?
   @State private var text: NSString = ""
@@ -180,6 +184,14 @@ private enum NovelFailure {
   private var title: String {
     work.chapters.first(where: { $0.id == key.chapterId })?.title ?? work.title
   }
+  private var chapterIndex: Int? { work.chapters.firstIndex { $0.id == key.chapterId } }
+
+  private func goToChapter(_ id: String) {
+    showingDirectory = false
+    guard id != key.chapterId, pending == nil else { return }
+    changeChapter?(ChapterKey(source: key.source, workId: key.workId, chapterId: id))
+  }
+
   private var modes: [(NovelTextMode, String)] {
     [(.original, "显示原文"), (.translated, "显示译文"), (.bilingual, "双语对照")]
   }
@@ -192,6 +204,13 @@ private enum NovelFailure {
         Spacer()
         if let document, view != nil {
           Menu(tr("阅读设置")) {
+            if changeChapter != nil {
+              Button(tr("章节目录")) { chapterFilter = ""; descending = false; showingDirectory = true }
+              if let current = chapterIndex {
+                Button(tr("上一章")) { goToChapter(work.chapters[current - 1].id) }.disabled(current == 0)
+                Button(tr("下一章")) { goToChapter(work.chapters[current + 1].id) }.disabled(current + 1 >= work.chapters.count)
+              }
+            }
             Button(tr("本章搜索")) { query = ""; searchingChapter = true }
             Button(tr("标记本章已读")) { jump(Int32(clamping: (document.text as NSString).length)) }
 
@@ -312,6 +331,27 @@ private enum NovelFailure {
         }
       }
     #endif
+    .sheet(isPresented: $showingDirectory) {
+      VStack(alignment: .leading, spacing: 12) {
+        Text(tr("章节目录")).font(.headline)
+        TextField(tr("搜索章节"), text: $chapterFilter)
+        Toggle(tr("倒序"), isOn: $descending)
+        let matches = work.chapters.filter { chapterFilter.isEmpty || $0.title.localizedCaseInsensitiveContains(chapterFilter) }
+        if matches.isEmpty { Text(tr("没有结果")).foregroundStyle(.secondary) }
+        List(descending ? Array(matches.reversed()) : matches, id: \.id) { chapter in
+          Button { goToChapter(chapter.id) } label: {
+            HStack {
+              Text(chapter.title)
+              if chapter.id == key.chapterId { Image(systemName: "checkmark") }
+            }
+          }
+        }
+        Button(tr("取消")) { showingDirectory = false }.keyboardShortcut(.cancelAction)
+      }.padding()
+      #if os(macOS)
+        .frame(minWidth: 360, minHeight: 320)
+      #endif
+    }
     .sheet(isPresented: $searchingChapter) {
       VStack(alignment: .leading, spacing: 12) {
         Text(tr("本章搜索")).font(.headline)
@@ -390,7 +430,16 @@ private enum NovelFailure {
       style = settings
       sourcePosition = Int32(
         clamping: saved?.pageIndex ?? (work.historyChapter == key.chapterId ? work.historyPage : 0))
+      let length = (body.text as NSString).length
+      sourcePosition = Int32(clamping: min(length, max(0, Int(sourcePosition))))
       updated = saved?.pageUpdatedMs ?? 0
+      if !incognito && length > 0 {
+        let stamp = max(updated + 1, Int64(Date().timeIntervalSince1970 * 1000))
+        let visit = PageTurn(key: key, historyChapterId: key.chapterId, chapterTitle: title,
+          pageIndex: Int64(sourcePosition), pageCount: Int64(length) + 1, updatedMs: stamp)
+        updated = try await session.turnPage(visit).pageUpdatedMs ?? stamp
+        try Task.checkCancellation()
+      }
       document = body
       try render(body, mode)
     } catch { if !Task.isCancelled { self.error = .load } }

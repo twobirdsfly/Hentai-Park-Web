@@ -845,7 +845,7 @@ private enum DetailDestination: Hashable, Identifiable {
         NovelReader(
           session: session, key: chapter, work: work, incognito: incognito, locale: locale,
           showBack: true, tr: tr,
-          back: { self.chapter = nil }, library: library
+          back: { self.chapter = nil }, library: library, changeChapter: { self.chapter = $0 }
         ).id(chapter)
       } else if work.media == "video" {
         MovieReader(
