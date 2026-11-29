@@ -260,7 +260,6 @@ struct ParkApp: App {
     @State private var windowID = UUID()
     @State private var group = 0
     @State private var destination: LibraryDestination?
-    @State private var novelAnchor: NovelReaderAnchor?
     @Environment(\.scenePhase) private var phase
     #if os(macOS)
     @EnvironmentObject private var desktop: DesktopActivation
@@ -453,6 +452,7 @@ private enum LibraryDestination {
     @Binding var group: Int
     @State private var retry = 0
     @Binding var destination: LibraryDestination?
+    @State private var novelAnchor: NovelReaderAnchor?
     @State private var expandedDownloads = Set<LibraryWorkID>()
     @State private var presentedHistory: HistoryShelf.Scope?
     @State private var showingComicExports = false
