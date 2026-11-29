@@ -818,6 +818,7 @@ private enum LibraryDestination {
 @MainActor private struct ReaderHardwareKeys: UIViewRepresentable {
     let rtl: Bool
     let vertical: Bool
+    let showsPageButtons: Bool
     let canAdvance: (Int32) -> Bool
     let advance: (Int32) -> Void
 
@@ -825,8 +826,11 @@ private enum LibraryDestination {
 
     func updateUIView(_ target: Target, context: Context) {
         let horizontal: Int32 = rtl ? 1 : -1
-        var steps = [UIKeyCommand.inputLeftArrow: horizontal, UIKeyCommand.inputRightArrow: -horizontal,
-                     UIKeyCommand.inputPageUp: -1, UIKeyCommand.inputPageDown: 1]
+        var steps = [UIKeyCommand.inputLeftArrow: horizontal, UIKeyCommand.inputRightArrow: -horizontal]
+        if !showsPageButtons {
+            steps[UIKeyCommand.inputPageUp] = -1
+            steps[UIKeyCommand.inputPageDown] = 1
+        }
         if vertical {
             steps[UIKeyCommand.inputUpArrow] = -1
             steps[UIKeyCommand.inputDownArrow] = 1
@@ -1083,6 +1087,8 @@ private extension UIWindow {
                     Button(tr("上一页")) { advance(-1) }.disabled(busy || !canAdvance(-1))
                         #if os(macOS)
                         .keyboardShortcut(readingSettings?.effective == .rightToLeft ? .rightArrow : .leftArrow, modifiers: [])
+                        #else
+                        .keyboardShortcut(.pageUp, modifiers: [])
                         #endif
                     Spacer()
                     if changeChapter != nil && work.chapters.count > 1 {
@@ -1095,6 +1101,8 @@ private extension UIWindow {
                     Button(tr("下一页")) { advance(1) }.disabled(busy || !canAdvance(1))
                         #if os(macOS)
                         .keyboardShortcut(readingSettings?.effective == .rightToLeft ? .leftArrow : .rightArrow, modifiers: [])
+                        #else
+                        .keyboardShortcut(.pageDown, modifiers: [])
                         #endif
                 }.environment(\.layoutDirection, readingSettings?.effective == .rightToLeft ? .rightToLeft : .leftToRight)
                  .padding()
@@ -1108,6 +1116,7 @@ private extension UIWindow {
             if phase == .active, !obscured, originalSelection == nil, !showAppearance, zoomAnchor == nil {
                 ReaderHardwareKeys(rtl: readingSettings?.effective == .rightToLeft,
                                    vertical: readingSettings?.effective == .vertical,
+                                   showsPageButtons: controlsVisible,
                                    canAdvance: { !busy && canAdvance($0) }, advance: { advance($0) })
             }
         }
@@ -1623,6 +1632,8 @@ private struct HomeRefresh: ViewModifier {
             if !dataSaver { feedRevision += 1 }
             attempt += 1
         }.onReceive(NotificationCenter.default.publisher(for: .parkSiteOrderChanged)) { _ in
+            attempt += 1
+        }.onReceive(NotificationCenter.default.publisher(for: .parkHomeSiteVisibilityChanged)) { _ in
             attempt += 1
         }.task(id: attempt) {
             do {

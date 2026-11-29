@@ -4,6 +4,7 @@ public extension Notification.Name {
     static let parkReaderModeChanged = Notification.Name("ParkReaderModeChanged")
     static let parkHistoryChanged = Notification.Name("ParkHistoryChanged")
     static let parkFavoritesChanged = Notification.Name("ParkFavoritesChanged")
+    static let parkHomeSiteVisibilityChanged = Notification.Name("ParkHomeSiteVisibilityChanged")
 }
 
 /// 一个进程的认证状态。窗口返回时按单调时钟计算，取消后只接受显式重试。
@@ -392,7 +393,11 @@ public actor ProgressSession {
     }
 
     public func setHomeSite(_ source: String, visible: Bool) async throws -> [String] {
-        try await run { store, _ in try store.setHomeMembership(name: "homeHiddenSources", entry: source, enabled: !visible) }
+        let hidden = try await run { store, _ in
+            try store.setHomeMembership(name: "homeHiddenSources", entry: source, enabled: !visible)
+        }
+        await MainActor.run { NotificationCenter.default.post(name: .parkHomeSiteVisibilityChanged, object: nil) }
+        return hidden
     }
 
     public func completeOnboarding(categories: [String], secureScreen: Bool, blurCovers: Bool = false) async throws {

@@ -131,6 +131,8 @@ enum InstalledSources {
         } else {
           ProgressView().frame(maxWidth: .infinity)
         }
+      }.onReceive(NotificationCenter.default.publisher(for: .parkHomeSiteVisibilityChanged)) { _ in
+        retry += 1
       }.task(id: retry) {
         failed = false
         do {
