@@ -90,6 +90,56 @@ pub fn parse_resource(kind: &str, format: &str, bytes: &[u8]) -> Result<Value> {
     Ok(raw)
 }
 
+/// 导入词条时保留接收书的对象或数组格式，避免两个来源的数字标识冲突。
+pub fn append_entries(book: &mut Value, bytes: &[u8]) -> Result<()> {
+    use std::collections::HashSet;
+    fn entries(value: &Value) -> Result<Vec<&Value>> {
+        match value {
+            Value::Array(items) => Ok(items.iter().collect()),
+            Value::Object(items) => Ok(items.values().collect()),
+            _ => Err(InvalidResource),
+        }
+    }
+    let incoming = parse_resource("lorebook", "json", bytes)?;
+    let incoming = incoming.get("entries").unwrap_or(&incoming["data"]["entries"]);
+    let target = if book.get("entries").is_some() || !book["data"].is_object() {
+        book
+    } else {
+        &mut book["data"]
+    };
+    let target = target.as_object_mut().ok_or(InvalidResource)?
+        .entry("entries").or_insert_with(|| Value::Array(Vec::new()));
+    let identity = |id: &Value| id.as_str().map(str::to_owned).unwrap_or_else(|| id.to_string());
+    let mut used = HashSet::new();
+    for item in entries(target)? {
+        for field in ["uid", "id"] {
+            if let Some(id) = item.get(field).filter(|v| !v.is_null()) { used.insert(identity(id)); }
+        }
+    }
+    let mut next = 0u64;
+    let mut slot = 0u64;
+    for item in entries(incoming)?.into_iter().filter(|v| v.is_object()) {
+        let mut addition = item.clone();
+        for field in ["uid", "id"] {
+            if let Some(id) = addition.get_mut(field).filter(|v| !v.is_null()) {
+                if !used.insert(identity(id)) {
+                    while !used.insert(next.to_string()) { next += 1; }
+                    *id = next.into();
+                }
+            }
+        }
+        match target {
+            Value::Array(items) => items.push(addition),
+            Value::Object(items) => {
+                while items.contains_key(&slot.to_string()) { slot += 1; }
+                items.insert(slot.to_string(), addition);
+            }
+            _ => return Err(InvalidResource),
+        }
+    }
+    Ok(())
+}
+
 /// 原样保留图像、动画与其他扩展块，仅替换卡片元数据。
 pub fn encode_resource(kind: &str, image: Option<&[u8]>, card: &Value) -> Result<Vec<u8>> {
     if !valid_content(kind, card) {

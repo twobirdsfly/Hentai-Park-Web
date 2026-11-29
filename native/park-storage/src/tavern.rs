@@ -19,6 +19,9 @@ pub struct Entry {
     pub id: String,
     pub kind: String,
     pub title: String,
+    pub pinned: bool,
+    pub updated_ms: i64,
+    pub search_terms: String,
 }
 pub struct Editor {
     pub key: String,
@@ -27,17 +30,54 @@ pub struct Editor {
 }
 
 pub fn catalog(db: &Connection) -> Result<Vec<Entry>> {
-    let mut query=db.prepare("SELECT uid,kind,COALESCE(json_extract(item_json,'$.title'),uid) FROM tavern_resources
-        UNION ALL SELECT id,'session',json_extract(data_json,'$.title') FROM tavern_sessions ORDER BY 3,1")?;
+    let mut query = db.prepare(
+        "SELECT uid, kind, COALESCE(json_extract(item_json,'$.title'),uid),
+                COALESCE(json_extract(item_json,'$.tavernPinned')=1,0), saved_at,
+                COALESCE((SELECT group_concat(value,' ') FROM json_each(item_json,'$.tags') WHERE type='text'),'') || ' ' ||
+                COALESCE((SELECT group_concat(value,' ') FROM json_each(card_json,
+                    CASE WHEN json_type(card_json,'$.data.tags')='array' THEN '$.data.tags' ELSE '$.tags' END)
+                    WHERE type='text'),'')
+         FROM tavern_resources
+         UNION ALL
+         SELECT id, 'session', COALESCE(json_extract(data_json,'$.title'),id), 0, updated_at,
+                COALESCE(json_extract(data_json,'$.tags'),'') || ' ' || COALESCE(json_extract(data_json,'$.notes'),'')
+         FROM tavern_sessions ORDER BY 3,1",
+    )?;
     let rows = query.query_map([], |r| {
         Ok(Entry {
             id: r.get(0)?,
             kind: r.get(1)?,
             title: r.get(2)?,
+            pinned: r.get(3)?,
+            updated_ms: r.get(4)?,
+            search_terms: r.get(5)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
+pub fn pin_resource(db: &Connection, uid: &str, pinned: bool) -> Result<()> {
+    let changed = db.execute(
+        "UPDATE tavern_resources SET item_json=json_set(item_json,'$.tavernPinned',?1) WHERE uid=?2",
+        params![i64::from(pinned), uid],
+    )?;
+    if changed == 0 { return Err(Error::Missing); }
+    Ok(())
+}
+
+pub fn delete_resource(db: &mut Connection, uid: &str) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let used: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tavern_sessions
+         WHERE resource_uid=?1 OR json_extract(data_json,'$.speaker')=?1
+            OR EXISTS (SELECT 1 FROM json_each(data_json,'$.books') WHERE value=?1))",
+        [uid], |row| row.get(0),
+    )?;
+    if used { return Err(Error::Conflict); }
+    tx.execute("DELETE FROM tavern_resources WHERE uid=?", [uid])?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub struct Asset {
     pub kind: String,
     pub format: String,
@@ -91,13 +131,16 @@ pub fn save_source_resource(
 }
 
 pub fn resource_sessions(db: &Connection, uid: &str) -> Result<Vec<Entry>> {
-    let mut query = db.prepare("SELECT id,COALESCE(json_extract(data_json,'$.title'),'') FROM tavern_sessions WHERE resource_uid=? ORDER BY updated_at DESC,id")?;
+    let mut query = db.prepare("SELECT id,COALESCE(json_extract(data_json,'$.title'),''),updated_at, COALESCE(json_extract(data_json,'$.tags'),'') || ' ' || COALESCE(json_extract(data_json,'$.notes'),'') FROM tavern_sessions WHERE resource_uid=? ORDER BY updated_at DESC,id")?;
     let entries = query
         .query_map([uid], |row| {
             Ok(Entry {
                 id: row.get(0)?,
                 kind: "session".into(),
                 title: row.get(1)?,
+                pinned: false,
+                updated_ms: row.get(2)?,
+                search_terms: row.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -213,6 +256,19 @@ pub fn write_draft(
     Ok(())
 }
 
+pub fn discard_draft(db: &Connection, key: &str, expected: &str) -> Result<()> {
+    if db.execute("DELETE FROM tavern_drafts WHERE id=? AND content=?", params![key,expected])? != 1 {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+pub fn text_revisions(db: &Connection, uid: &str) -> Result<Vec<(i64,String)>> {
+    let mut stmt = db.prepare("SELECT saved_at,content FROM tavern_edits WHERE uid=? ORDER BY saved_at DESC,rowid DESC LIMIT 8")?;
+    let rows = stmt.query_map([uid], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub fn save_card(
     db: &mut Connection,
     uid: Option<&str>,
@@ -222,8 +278,33 @@ pub fn save_card(
     private: bool,
     now: i64,
 ) -> Result<String> {
+    save_card_as(db,uid,kind,key,content,private,now,CardWrite::Update)
+}
+
+pub enum CardWrite<'a> {
+    Update,
+    Copy,
+    Restore { previous: &'a str },
+}
+
+pub fn save_card_as(
+    db: &mut Connection,
+    uid: Option<&str>,
+    kind: &str,
+    key: &str,
+    content: &str,
+    private: bool,
+    now: i64,
+    write: CardWrite<'_>,
+) -> Result<String> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let raw: Value = serde_json::from_str(content).map_err(|_| Error::Invalid)?;
+    let mut raw: Value = serde_json::from_str(content).map_err(|_| Error::Invalid)?;
+    if kind == "character" {
+        let fields = if raw.get("data").is_some_and(Value::is_object) { &mut raw["data"] } else { &mut raw };
+        if let Some(greetings) = fields.get_mut("alternate_greetings").and_then(Value::as_array_mut) {
+            greetings.retain(|v| !v.as_str().is_some_and(|text| text.trim().is_empty()));
+        }
+    }
     let saved = uid.map(|id| asset(&tx, id)).transpose()?;
     if let (Some(id), Some(a)) = (uid, &saved) {
         if a.kind != kind || a.key(id)? != key {
@@ -243,7 +324,8 @@ pub fn save_card(
         .optional()?
     };
     if let Some((original, _)) = &draft {
-        if original != content {
+        let expected = match write { CardWrite::Restore { previous } => previous, _ => content };
+        if original != expected {
             return Err(Error::Conflict);
         }
     }
@@ -257,7 +339,7 @@ pub fn save_card(
     let format = if image.is_some() { "png" } else { "json" };
     let fields = raw.get("data").filter(|v| v.is_object()).unwrap_or(&raw);
     let title = fields["name"].as_str().unwrap_or("").trim();
-    let id = match uid {
+    let id = match uid.filter(|_| !matches!(write, CardWrite::Copy)) {
         Some(id) => {
             tx.execute("UPDATE tavern_resources SET item_json=CASE WHEN ?1='' THEN item_json ELSE json_set(item_json,'$.title',?1) END,
                 card_json=?2,original=?3,saved_at=?4,format=?5 WHERE uid=?6",params![title,raw.to_string(),bytes,now,format,id])?;
@@ -265,12 +347,22 @@ pub fn save_card(
         }
         None => {
             let id: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
-            let uid = format!("tavern-local:{id}");
-            let item = json!({"source":"tavern-local","id":id,"mediaKind":"tavern","tavernKind":kind,"title":title});
+            let new_uid = format!("tavern-local:{id}");
+            let mut item = match uid {
+                Some(source_uid) => {
+                    let raw:String = tx.query_row("SELECT item_json FROM tavern_resources WHERE uid=?", [source_uid], |r| r.get(0))?;
+                    serde_json::from_str::<Value>(&raw).map_err(|_| Error::Invalid)?
+                }
+                None => json!({"mediaKind":"tavern","tavernKind":kind}),
+            };
+            if !item.is_object() { return Err(Error::Invalid); }
+            item["source"] = "tavern-local".into();
+            item["id"] = id.into();
+            if !title.is_empty() || item.get("title").is_none() { item["title"] = title.into(); }
             tx.execute(
                 "INSERT INTO tavern_resources VALUES(?,?,?,?,?,?,?)",
                 params![
-                    uid,
+                    new_uid,
                     item.to_string(),
                     kind,
                     format,
@@ -279,7 +371,7 @@ pub fn save_card(
                     now
                 ],
             )?;
-            uid
+            new_uid
         }
     };
     if !private {

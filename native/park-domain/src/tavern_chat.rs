@@ -117,6 +117,7 @@ fn order(e: &Value) -> i64 {
 fn cost(s: &str) -> usize {
     s.len() + 8
 }
+#[derive(Default)]
 struct Lore {
     before: Vec<String>,
     after: Vec<String>,
@@ -234,6 +235,14 @@ impl Lore {
         }
     }
 }
+pub fn preview_book(book: &Value, message: &str, mut roll: impl FnMut() -> f64) -> Value {
+    let book = if book["entries"].is_null() { fields(book) } else { book };
+    let mut lore = Lore::default();
+    let budget = num(book, "token_budget", 2048).clamp(0, 1_000_000) as usize;
+    lore.scan(book, &[json!({"content": message})], budget * 2, &Value::Null, &mut roll);
+    json!({"count": lore.before.len() + lore.after.len(), "explanations": lore.explanations})
+}
+
 fn speaking(s: &Value) -> &Value {
     s["cast"]
         .get(text(s, "speaker"))
@@ -449,11 +458,7 @@ pub fn prompt(
         x.replace("{{char}}", text(card, "name"))
             .replace("{{user}}", user)
     };
-    let mut lore = Lore {
-        before: vec![],
-        after: vec![],
-        explanations: vec![],
-    };
+    let mut lore = Lore::default();
     lore.scan(&card["character_book"], history, context, terms, &mut roll);
     for book in books {
         lore.scan(

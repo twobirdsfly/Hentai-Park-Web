@@ -13,6 +13,20 @@ fn new_id() -> Result<String> {
     getrandom::getrandom(&mut bytes).map_err(|_| StorageError::IoFailure)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
+fn lore_roll(failed: &mut bool) -> f64 {
+    let mut bytes = [0; 4];
+    if getrandom::getrandom(&mut bytes).is_err() { *failed = true; }
+    u32::from_le_bytes(bytes) as f64 / (u32::MAX as f64 + 1.0)
+}
+
+#[uniffi::export]
+pub fn preview_tavern_book(content: String, sample: String) -> Result<String> {
+    let mut failed = false;
+    let result = chat::preview_book(&parse(&content)?, &sample, || lore_roll(&mut failed));
+    if failed { return Err(StorageError::IoFailure); }
+    Ok(result.to_string())
+}
+
 #[derive(uniffi::Object)]
 pub struct TavernChat {
     db: Arc<ProgressStore>,
@@ -178,13 +192,7 @@ impl TavernChat {
             &parse(&config)?,
             &parse(&terms)?,
             &mode,
-            || {
-                let mut bytes = [0; 4];
-                if getrandom::getrandom(&mut bytes).is_err() {
-                    failed = true;
-                }
-                u32::from_le_bytes(bytes) as f64 / (u32::MAX as f64 + 1.0)
-            },
+            || lore_roll(&mut failed),
         )
         .map_err(|_| StorageError::InvalidTavernResource)?;
         if failed {

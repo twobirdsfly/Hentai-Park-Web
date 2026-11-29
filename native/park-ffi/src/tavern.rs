@@ -22,6 +22,22 @@ pub fn review_tavern_proposal(
         .map_err(|_| StorageError::InvalidTavernResource)
 }
 
+#[uniffi::export]
+pub fn tavern_text_changes(current: String, prior: String) -> std::result::Result<String, StorageError> {
+    use serde_json::{Map,Value};
+    let parse = |raw: &str| -> std::result::Result<Map<String,Value>,StorageError> {
+        let value: Value = serde_json::from_str(raw).map_err(|_| StorageError::InvalidTavernResource)?;
+        value.get("data").and_then(Value::as_object).or_else(||value.as_object())
+            .cloned().ok_or(StorageError::InvalidTavernResource)
+    };
+    let current = parse(&current)?;
+    let prior = parse(&prior)?;
+    let changed: Map<_,_> = current.keys().chain(prior.keys())
+        .filter(|key| current.get(*key) != prior.get(*key))
+        .map(|key|(key.clone(),prior.get(key).cloned().unwrap_or(Value::Null))).collect();
+    serde_json::to_string_pretty(&changed).map_err(|_| StorageError::InvalidTavernResource)
+}
+
 /// 按路径编辑已选字段。宿主显示层不重新编码未知 JSON 数字或其他扩展。
 #[uniffi::export]
 pub fn edit_tavern_field(
@@ -29,10 +45,19 @@ pub fn edit_tavern_field(
     path: Vec<String>,
     value: String,
 ) -> std::result::Result<String, StorageError> {
+    let replacement = serde_json::from_str(&value).map_err(|_| StorageError::InvalidTavernResource)?;
+    mutate_field(&content, &path, Some(replacement))
+}
+
+#[uniffi::export]
+pub fn remove_tavern_field(content: String, path: Vec<String>) -> Result<String> {
+    mutate_field(&content, &path, None)
+}
+
+fn mutate_field(content: &str, path: &[String], replacement: Option<serde_json::Value>) -> Result<String> {
     use serde_json::Value;
     let error = || StorageError::InvalidTavernResource;
-    let mut root: Value = serde_json::from_str(&content).map_err(|_| error())?;
-    let replacement: Value = serde_json::from_str(&value).map_err(|_| error())?;
+    let mut root: Value = serde_json::from_str(content).map_err(|_| error())?;
     let (key, parents) = path.split_last().ok_or_else(error)?;
     let mut target = &mut root;
     for part in parents {
@@ -43,18 +68,25 @@ pub fn edit_tavern_field(
         }
         .ok_or_else(error)?;
     }
-    match target {
-        Value::Object(o) => {
-            o.insert(key.clone(), replacement);
-        }
-        Value::Array(a) if key == "-" => a.push(replacement),
-        Value::Array(a) => {
-            let idx = key.parse::<usize>().map_err(|_| error())?;
-            *a.get_mut(idx).ok_or_else(error)? = replacement;
+    match (target, replacement) {
+        (Value::Object(o), Some(value)) => { o.insert(key.clone(), value); }
+        (Value::Object(o), None) => { o.remove(key).ok_or_else(error)?; }
+        (Value::Array(items), Some(value)) if key == "-" => items.push(value),
+        (Value::Array(items), value) => {
+            let index: usize = key.parse().map_err(|_| error())?;
+            if index >= items.len() { return Err(error()); }
+            if let Some(value) = value { items[index] = value; } else { items.remove(index); }
         }
         _ => return Err(error()),
     }
     Ok(root.to_string())
+}
+
+#[uniffi::export]
+pub fn import_tavern_entries(content: String, bytes: Vec<u8>) -> Result<String> {
+    let mut book = serde_json::from_str(&content).map_err(|_| StorageError::InvalidTavernResource)?;
+    park_domain::tavern::append_entries(&mut book, &bytes).map_err(|_| StorageError::InvalidTavernResource)?;
+    Ok(book.to_string())
 }
 
 impl From<store::Error> for StorageError {
@@ -73,6 +105,15 @@ pub struct TavernEntry {
     pub id: String,
     pub kind: String,
     pub title: String,
+    pub pinned: bool,
+    pub updated_ms: i64,
+    pub search_terms: String,
+}
+impl From<store::Entry> for TavernEntry {
+    fn from(row: store::Entry) -> Self {
+        Self { id: row.id, kind: row.kind, title: row.title, pinned: row.pinned,
+               updated_ms: row.updated_ms, search_terms: row.search_terms }
+    }
 }
 #[derive(uniffi::Record)]
 pub struct TavernEditor {
@@ -80,6 +121,12 @@ pub struct TavernEditor {
     pub content: String,
     pub recovered: bool,
 }
+#[derive(uniffi::Record)]
+pub struct TavernTextRevision {
+    pub saved_at: i64,
+    pub content: String,
+}
+
 pub(crate) fn now() -> Result<i64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -96,13 +143,19 @@ impl ProgressStore {
         let db = self.lock()?;
         Ok(store::catalog(&db)?
             .into_iter()
-            .map(|r| TavernEntry {
-                id: r.id,
-                kind: r.kind,
-                title: r.title,
-            })
+            .map(TavernEntry::from)
             .collect())
     }
+    pub fn pin_tavern_resource(&self, uid: String, pinned: bool) -> Result<()> {
+        let db = self.lock()?;
+        Ok(store::pin_resource(&db, &uid, pinned)?)
+    }
+
+    pub fn delete_tavern_resource(&self, uid: String) -> Result<()> {
+        let mut db = self.lock()?;
+        Ok(store::delete_resource(&mut db, &uid)?)
+    }
+
     pub fn tavern_editor(
         &self,
         uid: Option<String>,
@@ -131,6 +184,28 @@ impl ProgressStore {
             previous.as_deref(),
         )?)
     }
+    pub fn discard_tavern_draft(&self, key: String, expected: String) -> Result<()> {
+        let db = self.lock()?;
+        Ok(store::discard_draft(&db,&key,&expected)?)
+    }
+
+    pub fn tavern_text_revisions(&self, uid: String) -> Result<Vec<TavernTextRevision>> {
+        let db = self.lock()?;
+        Ok(store::text_revisions(&db,&uid)?.into_iter()
+            .map(|(saved_at,content)| TavernTextRevision { saved_at,content }).collect())
+    }
+
+    pub fn copy_tavern_card(&self, uid: String, kind: String, key: String, content: String, private: bool) -> Result<String> {
+        let mut db = self.lock()?;
+        Ok(store::save_card_as(&mut db,Some(&uid),&kind,&key,&content,private,now()?,store::CardWrite::Copy)?)
+    }
+
+    pub fn restore_tavern_card(&self, uid: String, kind: String, key: String, content: String, previous: String) -> Result<String> {
+        let mut db = self.lock()?;
+        Ok(store::save_card_as(&mut db,Some(&uid),&kind,&key,&content,false,now()?,
+            store::CardWrite::Restore { previous:&previous })?)
+    }
+
     pub fn save_tavern_card(
         &self,
         uid: Option<String>,
