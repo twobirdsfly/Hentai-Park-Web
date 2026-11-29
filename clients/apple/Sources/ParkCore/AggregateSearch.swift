@@ -7,6 +7,11 @@ public struct SearchScope: Sendable {
 }
 
 extension ProgressSession {
+  public func searchHistory(_ scope: [String], edit: KeywordHistoryEdit = .read) async throws -> [String] {
+    try await run { store, _ in try store.keywordHistory(scope: scope, edit: edit) }
+  }
+
+
   public func searchScope(_ library: SourceLibrary, category: String? = nil, preferred: String? = nil, metadataOnly: Bool = false) async throws -> SearchScope {
     struct Scope: Decodable, Sendable {
       let aggregateExcluded: [String]?

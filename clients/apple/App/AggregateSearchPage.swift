@@ -11,6 +11,13 @@ import SwiftUI
   var category: String? = nil
   var preferred: String? = nil
   var metadataOnly = false
+  @State private var history: [String] = []
+  @State private var historyError = false
+  @State private var selectedDomain = ""
+  @State private var availableDomains: [String] = []
+  private var domain: String? { category ?? (selectedDomain.isEmpty ? nil : selectedDomain) }
+  private var historyScope: [String] { domain.map { ["domain",$0] } ?? ["all"] }
+
   @State private var scope: SearchScope?
   @State private var query = ""
   @State private var term = ""
@@ -43,17 +50,60 @@ import SwiftUI
             if let group, let row = rows.first(where: { $0.id == group }) {
               Text(row.site.name ?? row.id).font(.headline)
             } else {
-              TextField(tr("搜索"), text: $query).onSubmit(submit)
+              TextField(tr("搜索"), text: $query).onSubmit { submit() }
                 .accessibilityIdentifier("aggregate-keyword")
-              Button(tr("搜索"), action: submit).disabled(scope == nil)
+              Button(tr("搜索")) { submit() }.accessibilityIdentifier("aggregate-submit").disabled(scope == nil)
               if category == nil { Button(tr("站点")) { excluded = scope?.excluded ?? []; choosing = true }.disabled(scope == nil) }
             }
           }.padding(.horizontal)
+          if group == nil && !metadataOnly {
+            HStack {
+              if #available(iOS 16.0, macOS 13.0, *) {
+                PasteButton(payloadType: String.self) { values in
+                  guard let text = values.first?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
+                  query = text
+                  submit()
+                }.disabled(scope == nil)
+              }
+              if category == nil && !availableDomains.isEmpty {
+                Picker(tr("内容分类"), selection: $selectedDomain) {
+                  Text(tr("全部分类")).tag("")
+                  ForEach(availableDomains,id: \.self) { value in Text(tr(appleCategoryOptions.first { $0.id == value }?.label ?? value)).tag(value) }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("aggregate-domain")
+                .onChange(of: selectedDomain) { _ in
+                  scope = nil
+                  rows = []
+                  term = ""
+                  query = ""
+                  history = []
+                  revision += 1
+                  reload += 1
+                }
+              }
+            }.padding(.horizontal)
+          }
+          if historyError { Text(tr("保存失败，请重试")).padding(.horizontal) }
           if let status {
             Text(tr(status)).padding(.horizontal)
             if scope == nil { Button(tr("重试")) { reload += 1 } }
           } else if scope == nil { ProgressView() }
           List {
+            if group == nil && !metadataOnly && query.isEmpty && !history.isEmpty {
+              Section(header: Text(tr("搜索历史"))) {
+                ForEach(history,id: \.self) { word in
+                  HStack {
+                    Button(word) { query = word; submit() }
+                    Spacer()
+                    Button(role: .destructive) { editHistory(.remove(term: word)) } label: {
+                      Image(systemName: "trash").accessibilityLabel(tr("删除") + " " + word)
+                    }
+                  }.buttonStyle(.borderless)
+                }
+                Button(tr("清空"),role: .destructive) { editHistory(.clear) }
+              }
+            }
             ForEach(rows.filter { group == nil || $0.id == group }) { row in
               Section(header: Text(row.site.name ?? row.site.key)) {
                 ForEach(row.items) { item in
@@ -80,7 +130,21 @@ import SwiftUI
     }.task(id: reload) {
       do {
         guard let library = InstalledSources.library else { throw SiteReadError.malformed }
-        scope = try await session.searchScope(library, category: category, preferred: preferred, metadataOnly: metadataOnly)
+        if category == nil && !metadataOnly {
+          let all = try await session.searchScope(library, preferred: preferred)
+          try Task.checkCancellation()
+          let available = Set(all.sites.compactMap(\.category))
+          let known = appleCategoryOptions.map(\.id)
+          availableDomains = known.filter(available.contains) + available.subtracting(known).sorted()
+        }
+        let next = try await session.searchScope(library, category: domain, preferred: preferred, metadataOnly: metadataOnly)
+        try Task.checkCancellation()
+        scope = next
+        if !metadataOnly {
+          let saved = try await session.searchHistory(historyScope)
+          try Task.checkCancellation()
+          history = saved
+        }
         if !initialKeyword.isEmpty && term.isEmpty { query = initialKeyword; submit() }
         status = nil
       } catch { if !Task.isCancelled { status = "站点加载失败，请重试" } }
@@ -116,7 +180,7 @@ import SwiftUI
               do {
                 guard let library = InstalledSources.library else { throw SiteReadError.malformed }
                 try await session.setSearchExcluded(excluded)
-                scope = try await session.searchScope(library)
+                scope = try await session.searchScope(library,category: domain,preferred: preferred,metadataOnly: metadataOnly)
                 status = nil
                 choosing = false
                 rows = []
@@ -129,10 +193,21 @@ import SwiftUI
     }
   }
 
+  private func editHistory(_ edit: KeywordHistoryEdit) {
+    let key = historyScope
+    Task {
+      do {
+        let saved = try await session.searchHistory(key,edit: edit)
+        if key == historyScope { history = saved; historyError = false }
+      } catch { if key == historyScope { historyError = true } }
+    }
+  }
+
   private func submit() {
     guard scope != nil else { return }
     group = nil
     term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !metadataOnly && !incognito && !term.isEmpty { editHistory(.remember(term: term)) }
     rows = []
     revision += 1
   }

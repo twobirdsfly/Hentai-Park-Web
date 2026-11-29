@@ -3,10 +3,24 @@ use park_storage::backup::{self, Scope};
 use std::{fs, path::Path, sync::Arc};
 
 #[derive(uniffi::Enum)]
+pub enum KeywordHistoryEdit {
+    Read,
+    Remember { term: String },
+    Remove { term: String },
+    Clear,
+}
+
+#[derive(uniffi::Enum)]
 pub enum BackupScope {
     Manual,
     WithCredentials,
     Automatic,
+}
+
+#[derive(uniffi::Record)]
+pub struct RestoredSource {
+    pub key: String,
+    pub url: String,
 }
 impl From<backup::Error> for StorageError {
     fn from(value: backup::Error) -> Self {
@@ -36,7 +50,7 @@ impl ProgressStore {
         polyfills: String,
         browser: Box<dyn crate::RecoveryBrowser>,
         request: Arc<Request>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Vec<RestoredSource>, StorageError> {
         use park_storage::recovery;
         let _gate = recovery::gate(&self.root, true)?;
         let mut db = self.lock()?;
@@ -46,7 +60,7 @@ impl ProgressStore {
         request.check()?;
         let src =
             std::io::BufReader::new(fs::File::open(file).map_err(|_| StorageError::IoFailure)?);
-        let plan = backup::Import::read(&self.root, src, |source, digest| {
+        let mut plan = backup::Import::read(&self.root, src, |source, digest| {
             let call = park_runtime::Invocation::child(
                 std::time::Duration::from_secs(10),
                 &request.cancelled,
@@ -56,7 +70,9 @@ impl ProgressStore {
                     .map_err(|_| backup::Error::Invalid)?;
             Ok(park_storage::cookies::declared_domains(&manifest))
         })?;
-        self.apply_backup(&mut db, plan, Some(&bridge), &request)
+        let missing = std::mem::take(&mut plan.missing_urls);
+        self.apply_backup(&mut db, plan, Some(&bridge), &request)?;
+        Ok(missing.into_iter().map(|(key, url)| RestoredSource { key, url }).collect())
     }
     pub fn restore_desktop_backup(
         &self,
@@ -126,6 +142,16 @@ impl ProgressStore {
         )?)
     }
 
+    pub fn automatic_desktop_backup_if_due(
+        &self, directory: String, timestamp: String, registry: String, request: Arc<Request>,
+    ) -> Result<Option<String>, StorageError> {
+        let _gate = park_storage::recovery::gate(&self.root, true)?;
+        let db = self.lock()?;
+        let installed = serde_json::from_str(&registry).map_err(|_| StorageError::InvalidBackup)?;
+        Ok(backup::automatic_desktop_if_due(&db, &self.root, Path::new(&directory), &timestamp,
+            &installed, || request.cancelled.is_cancelled())?)
+    }
+
     pub fn automatic_backup_if_due(
         &self,
         directory: String,
@@ -149,10 +175,14 @@ impl ProgressStore {
             return Err(StorageError::InvalidBackup);
         }
         let _gate = park_storage::recovery::gate(&self.root, true)?;
+        let image_limit = (name == "imageConcurrency").then(|| value.as_u64()).flatten();
         if name == "tagDownloadReminders" && value == true {
             backup::set_preferences(&self.root, [(name, value), ("tagDownloadIgnoredSources".into(), serde_json::json!([]))])?;
         } else {
             backup::set_preferences(&self.root, [(name, value)])?;
+        }
+        if let Some(limit) = image_limit {
+            self.images.set_per_host(limit as usize);
         }
         Ok(())
     }
@@ -230,6 +260,17 @@ impl ProgressStore {
         let _gate = park_storage::recovery::gate(&self.root, true)?;
         backup::set_preferences(&self.root,values)?;
         Ok(())
+    }
+
+    pub fn keyword_history(&self, scope: Vec<String>, edit: KeywordHistoryEdit) -> Result<Vec<String>, StorageError> {
+        let _gate = park_storage::recovery::gate(&self.root, !matches!(edit, KeywordHistoryEdit::Read))?;
+        let change = match &edit {
+            KeywordHistoryEdit::Read => backup::HistoryEdit::Read,
+            KeywordHistoryEdit::Remember { term } => backup::HistoryEdit::Remember(term),
+            KeywordHistoryEdit::Remove { term } => backup::HistoryEdit::Remove(term),
+            KeywordHistoryEdit::Clear => backup::HistoryEdit::Clear,
+        };
+        Ok(backup::search_history(&self.root, &scope, change)?)
     }
 
     pub fn remember_game_reply(&self, source: String) -> Result<(), StorageError> {
