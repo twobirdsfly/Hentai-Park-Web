@@ -1,4 +1,7 @@
 {
+  "阅读辅助": "Asistencia de lectura",
+  "没有结果": "Sin resultados",
+  "章节目录": "Capítulo Índice de contenidos",
   "当前窗口的方向由系统管理": "El sistema controla la orientación de esta ventana.",
   "本页没有新增预览，可继续加载": "Esta página no contiene vistas previas nuevas. Puedes cargar más.",
   "开始日期": "Fecha de inicio",
@@ -2123,5 +2126,6 @@
   "复制解压密码": "Copiar contraseña del archivo",
   "将删除书库中的导入副本，原始归档会保留。": "Se eliminará la copia importada de la biblioteca. Se conservará el archivo original.",
   "保存文件后，可从系统下载列表分享。": "Guarda el archivo y compártelo desde las descargas del sistema.",
-  "加入下载队列": "Añadir a descargas"
+  "加入下载队列": "Añadir a descargas",
+  "请先选择正文中的文字。": "Primero seleccione el texto en el texto."
 }

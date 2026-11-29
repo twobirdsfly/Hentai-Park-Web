@@ -3,6 +3,29 @@ import CoreText
 import ParkCore
 import SwiftUI
 
+private struct ChapterMatch: Identifiable {
+  let id: Int
+  let excerpt: String
+
+  static func find(_ query: String, in body: NSString) -> [ChapterMatch] {
+    let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !term.isEmpty else { return [] }
+    var offset = 0
+    var found: [ChapterMatch] = []
+    while offset < body.length && found.count < 500 {
+      let range = body.range(of: term, options: [.literal, .caseInsensitive],
+                             range: NSRange(location: offset, length: body.length - offset))
+      guard range.location != NSNotFound, range.length > 0 else { break }
+      let start = max(0, range.location - 20)
+      let end = min(body.length, NSMaxRange(range) + 28)
+      let excerpt = body.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end-start))
+      found.append(ChapterMatch(id: range.location, excerpt: body.substring(with: excerpt)))
+      offset = NSMaxRange(range)
+    }
+    return found
+  }
+}
+
 /// 断行和绘制使用相同的字体、宽度及 Core Text 行；字号或窗口改变时从原文锚点重新排版。
 private struct NovelPage {
   let lines: [CTLine]
@@ -143,6 +166,8 @@ private enum NovelFailure {
   @State private var style: NovelPreferences?
   @State private var viewport: CGSize = .zero
   @ScaledMetric(relativeTo: .body) private var fontScale: CGFloat = 1
+  @State private var searchingChapter = false
+  @State private var query = ""
   @State private var notes = false
   @State private var error: NovelFailure?
   @State private var retry = 0
@@ -167,6 +192,9 @@ private enum NovelFailure {
         Spacer()
         if let document, view != nil {
           Menu(tr("阅读设置")) {
+            Button(tr("本章搜索")) { query = ""; searchingChapter = true }
+            Button(tr("标记本章已读")) { jump(Int32(clamping: (document.text as NSString).length)) }
+
             Menu(tr("字体")) {
               ForEach(["system","serif","monospace"],id: \.self) { family in
                 Button(tr(family == "system" ? "系统字体" : family == "serif" ? "衬线字体" : "等宽字体")) { updateStyle(.family(family)) }
@@ -204,7 +232,10 @@ private enum NovelFailure {
       }
       if let view {
         let font = CGFloat(fontSize) * fontScale
-        let page = NovelPage(text: text, cursor: Int(cursor), box: viewport, fontSize: font, style: style)
+        let start = cursor > 0 && Int(cursor) == text.length
+          ? NovelPage(text: text, cursor: Int(cursor), box: viewport, fontSize: font, style: style, backwards: true).next
+          : Int(cursor)
+        let page = NovelPage(text: text, cursor: start, box: viewport, fontSize: font, style: style)
         let canAdvance = viewport.width > 0 && viewport.height > 0 && pending == nil
           && page.next > Int(cursor) && page.next < text.length
         VStack(spacing: 0) {
@@ -242,9 +273,9 @@ private enum NovelFailure {
           HStack {
             Button(tr("上一页")) {
               let previous = NovelPage(
-                text: text, cursor: Int(cursor), box: viewport, fontSize: font, style: style, backwards: true)
+                text: text, cursor: start, box: viewport, fontSize: font, style: style, backwards: true)
               jump(view.source(offset: Int32(previous.next)), display: Int32(previous.next))
-            }.disabled(cursor <= 0 || pending != nil || viewport == .zero)
+            }.disabled(start <= 0 || pending != nil || viewport == .zero)
             Spacer()
             Button(tr("下一页")) {
               jump(view.source(offset: Int32(page.next)), display: Int32(page.next))
@@ -281,6 +312,25 @@ private enum NovelFailure {
         }
       }
     #endif
+    .sheet(isPresented: $searchingChapter) {
+      VStack(alignment: .leading, spacing: 12) {
+        Text(tr("本章搜索")).font(.headline)
+        TextField(tr("搜索正文"), text: $query).textFieldStyle(.roundedBorder)
+        let matches = ChapterMatch.find(query, in: (document?.text ?? "") as NSString)
+        if !query.isEmpty && matches.isEmpty { Text(tr("没有结果")).foregroundStyle(.secondary) }
+        List(matches) { hit in
+          Button(hit.excerpt) {
+            searchingChapter = false
+            jump(Int32(clamping: hit.id))
+          }
+        }
+        Button(tr("取消")) { searchingChapter = false }
+          .keyboardShortcut(.cancelAction)
+      }.padding()
+      #if os(macOS)
+        .frame(minWidth: 360, minHeight: 320)
+      #endif
+    }
     .sheet(isPresented: $notes) {
       VStack {
         Text(tr("书签与标注")).font(.headline)

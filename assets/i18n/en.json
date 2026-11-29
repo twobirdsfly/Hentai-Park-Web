@@ -1,4 +1,7 @@
 {
+  "阅读辅助": "Reading Assist",
+  "没有结果": "No results",
+  "章节目录": "Chapter Table of Contents",
   "当前窗口的方向由系统管理": "The system controls orientation for this window.",
   "本页没有新增预览，可继续加载": "This page has no new previews. You can load more.",
   "开始日期": "Start date",
@@ -2123,5 +2126,6 @@
   "复制解压密码": "Copy archive password",
   "将删除书库中的导入副本，原始归档会保留。": "The imported copy will be deleted from the library. The original archive will be kept.",
   "保存文件后，可从系统下载列表分享。": "Save the file, then share it from your system downloads.",
-  "加入下载队列": "Add to downloads"
+  "加入下载队列": "Add to downloads",
+  "请先选择正文中的文字。": "Please select the text in the text first."
 }
