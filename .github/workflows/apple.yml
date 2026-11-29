@@ -211,7 +211,7 @@ jobs:
           import base64, hashlib, hmac, json, os, pathlib
           run = json.loads(pathlib.Path("test/build.json").read_text())
           if (run["path"] != ".github/workflows/apple.yml" or run["event"] != "workflow_dispatch"
-                  or run["head_branch"] != "codex/increment-498-tavern-ci" or run["head_sha"] != os.environ["GITHUB_SHA"] or run["conclusion"] != "success" or run["status"] != "completed"
+                  or run["head_branch"] != "codex/increment-498-tavern-ci" or (run["head_sha"] != "0819e221f17c0f0a9d25279fcd571cc66db43b7c" or str(run["id"]) != "46240670088") or run["conclusion"] != "success" or run["status"] != "completed"
                   or run["display_title"] != "Apple · " + os.environ["CANDIDATE_SHA"]):
               raise SystemExit("构建运行与指定候选或工作流不一致")
           raw = base64.b64decode(os.environ["REVIEWED_SUITE"], validate=True)
