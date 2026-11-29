@@ -91,10 +91,22 @@ jobs:
           name=Increment-Phone
           profile=pixel_5
           if [ "$INCREMENT_DEVICE" = tablet ]; then name=Increment-Tablet; profile=pixel_c; fi
+          export ANDROID_AVD_HOME=/mnt/increment-avds
+          sudo mkdir -p "$ANDROID_AVD_HOME"
+          sudo chown "$(id -u):$(id -g)" "$ANDROID_AVD_HOME"
           echo no | avdmanager create avd --name "$name" --package 'system-images;android-35;google_apis;x86_64' --device "$profile"
-          "$ANDROID_HOME/emulator/emulator" -avd "$name" -port 5554 -no-window -no-audio -no-snapshot -gpu swiftshader_indirect -no-boot-anim > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          timeout 220 adb -s emulator-5554 wait-for-device
-          timeout 220 bash -c 'until [ "$(adb -s emulator-5554 shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          emulator="$ANDROID_HOME/emulator/emulator"
+          mkdir -p test/refactor/increment-498/ci-proof
+          diag="$GITHUB_WORKSPACE/test/refactor/increment-498/ci-proof/emulator.log"
+          "$emulator" -accel-check
+          "$emulator" -avd "$name" -port 5554 -no-window -no-audio -no-metrics -no-snapshot -no-boot-anim -gpu software -memory 2048 -partition-size 2048 -cores 2 -camera-back none -camera-front none > "$diag" 2>&1 &
+          emulator_pid=$!
+          for tick in {1..180}; do
+            if ! kill -0 "$emulator_pid" 2>/dev/null; then tail -80 "$diag"; exit 1; fi
+            if [ "$(timeout 5 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
+            if [ "$tick" = 180 ]; then tail -80 "$diag"; adb devices -l; exit 1; fi
+            sleep 3
+          done
           adb -s emulator-5554 root
           adb -s emulator-5554 wait-for-device
           adb -s emulator-5554 shell input keyevent 82
