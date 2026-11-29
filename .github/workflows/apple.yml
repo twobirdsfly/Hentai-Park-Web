@@ -8,7 +8,7 @@ permissions:
   contents: read
 env:
   EXPECTED_CANDIDATE: 18fae1f6261a09494bf9625135e4113ad83d374e
-  SUITE_SHA: 99be4b73d14664167d018aceeabce7a461e72e0be9da0b0c57e778d1059bf301
+  SUITE_SHA: e4cf3ac3f3521e9ab0acedd79535197eca82c49e14c248a8e8cbece3eaf00af8
 jobs:
   winui:
     runs-on: windows-2025
