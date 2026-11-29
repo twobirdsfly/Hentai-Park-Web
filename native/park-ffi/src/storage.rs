@@ -176,7 +176,7 @@ impl ProgressStore {
             .unwrap_or_default();
         let image_concurrency = settings["imageConcurrency"].as_u64()
             .unwrap_or(6)
-            .clamp(2, 16);
+            .clamp(2, 12);
         Ok(Arc::new(Self {
             ledger: Ledger::new(db)?,
             chats: Default::default(),
@@ -202,6 +202,21 @@ impl ProgressStore {
         Ok(self
             .ledger
             .turn_page(turn, &|| request.cancelled.is_cancelled())?)
+    }
+    pub fn save_bundle_position(
+        &self,
+        parent: ChapterKey,
+        position: MediaPosition,
+        request: Arc<Request>,
+    ) -> Result<ChapterProgress> {
+        request.check()?;
+        if parent.source != position.key.source || parent.work_id != position.key.work_id {
+            return Err(StorageError::InvalidProgress);
+        }
+        self.checked_bundle_file(&parent, &position.key.chapter_id, true)?;
+        Ok(self.ledger.save_position_with_origin(position, Some(&parent), &|| {
+            request.cancelled.is_cancelled()
+        })?)
     }
     pub fn save_position(
         &self,

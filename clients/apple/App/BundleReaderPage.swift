@@ -20,7 +20,19 @@ import ParkCore
   var body: some View {
     Group {
       if let bundle, let selected {
-        asset(selected, bundle: bundle)
+        VStack {
+          asset(selected, bundle: bundle).id(selected.id)
+          if selected.kind == "image" || (selected.kind == "video" && bundle.contents.kind != "voice") {
+            let media = bundle.contents.entries.filter { $0.parent == selected.parent && ["image", "video"].contains($0.kind) }
+            if let index = media.firstIndex(where: { $0.id == selected.id }), media.count > 1 {
+              HStack {
+                Button(tr("上一页")) { self.selected = media[index - 1] }.disabled(index == 0)
+                Spacer()
+                Button(tr("下一页")) { self.selected = media[index + 1] }.disabled(index + 1 == media.count)
+              }.padding(.horizontal)
+            }
+          }
+        }
       } else {
         VStack(alignment: .leading) {
           Button(tr("返回")) { if parents.isEmpty { back() } else { parents.removeLast() } }.padding(.horizontal)
@@ -98,6 +110,8 @@ import ParkCore
         Text(node.name).font(.headline)
         if node.kind == "image" {
           BundlePicture(session: session, key: bundle.key, node: node, maximum: 4096, tr: tr)
+        } else if node.kind == "script" {
+          BundleScript(session: session, key: bundle.key, node: node, tr: tr)
         } else {
           BundleExport(session: session, key: bundle.key, node: node, tr: tr)
         }
@@ -137,6 +151,41 @@ import ParkCore
   }
 }
 
+@MainActor private struct BundleScript: View {
+  let session: ProgressSession
+  let key: ChapterKey
+  let node: BundleEntry
+  let tr: (String) -> String
+  @State private var text: String?
+  @State private var failed = false
+  @State private var attempt = 0
+
+  var body: some View {
+    Group {
+      if let text { ScrollView { Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) } }
+      else if failed { Button(tr("重试")) { attempt += 1 } }
+      else { ProgressView() }
+    }.task(id: attempt) {
+      do {
+        failed = false
+        let url = try await session.bundleAsset(key, node: node.id)
+        let value = try await Task.detached {
+          let file = try FileHandle(forReadingFrom: url)
+          defer { try? file.close() }
+          let limit = 2 * 1024 * 1024
+          let data = try file.read(upToCount: limit + 1) ?? Data()
+          guard data.count <= limit, let decoded = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadCorruptFile)
+          }
+          return decoded
+        }.value
+        try Task.checkCancellation()
+        text = value
+      } catch { if !Task.isCancelled { failed = true } }
+    }
+  }
+}
+
 private struct ExportedAsset: FileDocument {
   static var readableContentTypes: [UTType] { [.data] }
   let file: FileWrapper
@@ -152,6 +201,9 @@ private struct ExportedAsset: FileDocument {
   let key: ChapterKey
   let node: BundleEntry
   let tr: (String) -> String
+  @State private var shareURL: URL?
+  @State private var shareAttempt = 0
+  @State private var shareFailed = false
   @State private var document: ExportedAsset?
   @State private var presenting = false
   @State private var busy = false
@@ -159,6 +211,8 @@ private struct ExportedAsset: FileDocument {
 
   var body: some View {
     VStack(alignment: .leading) {
+      if let shareURL { FileShareButton(url: shareURL, label: tr("分享")) }
+      else if shareFailed { Button(tr("重试")) { shareAttempt += 1 } }
       Button(tr("导出")) {
         guard !busy else { return }
         busy = true
@@ -173,6 +227,13 @@ private struct ExportedAsset: FileDocument {
         }
       }.disabled(busy)
       if failed { Text(tr("导出失败，请重试")) }
+    }.task(id: shareAttempt) {
+      do {
+        shareFailed = false
+        let url = try await session.bundleAsset(key, node: node.id)
+        try Task.checkCancellation()
+        shareURL = url
+      } catch { if !Task.isCancelled { shareFailed = true } }
     }.fileExporter(isPresented: $presenting, document: document, contentType: .data,
       defaultFilename: URL(fileURLWithPath: node.name).lastPathComponent) { result in
         document = nil

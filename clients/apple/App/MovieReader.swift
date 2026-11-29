@@ -24,6 +24,7 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
   private var preparingPlayer: AVPlayer?
   private var statusObservation: NSKeyValueObservation?
   private var identity = UUID()
+  private var bundleKey: ChapterKey?
   private var key: ChapterKey?
   private var title = ""
   private var incognito = false
@@ -121,6 +122,7 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
       self.session = session
       self.route = route
       self.key = recording == nil ? key : nil
+      self.bundleKey = bundle
       self.title = title
       self.duration = end
       self.savedDuration = previous.flatMap { $0.durationSeconds > 0 ? $0.durationSeconds : nil }
@@ -163,13 +165,14 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
     let value = MediaPosition(
       key: key, chapterTitle: title, seconds: seconds, durationSeconds: duration, updatedMs: stamp)
     let earlier = pending
+    let bundle = bundleKey
     let generation = identity
     lastPosition = seconds
     savedDuration = duration ?? savedDuration
     let save = Task { [weak self] in
       _ = await earlier?.value
       do {
-        _ = try await session.savePosition(value)
+        _ = try await session.savePosition(value, bundle: bundle)
         if self?.identity == generation { self?.saveFailed = false }
         return true
       } catch {

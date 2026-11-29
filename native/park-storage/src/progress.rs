@@ -327,6 +327,20 @@ impl Ledger {
         position: MediaPosition,
         cancelled: &impl Fn() -> bool,
     ) -> Result<ChapterProgress> {
+        self.save_position_with_origin(position, None, cancelled)
+    }
+
+    pub fn save_position_with_origin(
+        &self,
+        position: MediaPosition,
+        origin: Option<&ChapterKey>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<ChapterProgress> {
+        if origin.is_some_and(|parent| {
+            parent.source != position.key.source || parent.work_id != position.key.work_id
+        }) {
+            return Err(Error::InvalidProgress);
+        }
         if position.seconds < 0
             || position.duration_seconds.is_some_and(|n| n < 0)
             || position.updated_ms < 0
@@ -351,7 +365,7 @@ impl Ledger {
                 };
             }
         }
-        ensure_work(&tx, self.layout, key)?;
+        ensure_work(&tx, self.layout, origin.unwrap_or(key))?;
         let finished = duration > 0 && position.seconds >= duration;
         tx.execute(
             self.layout.set_position,

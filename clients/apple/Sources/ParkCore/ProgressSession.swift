@@ -655,8 +655,14 @@ public actor ProgressSession {
         try await run { store, _ in try store.changesSince(after: revision) }
     }
 
-    public func savePosition(_ position: MediaPosition) async throws -> ChapterProgress {
-        try await run { try $0.savePosition(position: position, request: $1) }
+    public func savePosition(_ position: MediaPosition, bundle: ChapterKey? = nil) async throws -> ChapterProgress {
+        try await run { store, request in
+            do { return try store.savePosition(position: position, request: request) }
+            catch StorageError.MissingWork {
+                guard let bundle else { throw StorageError.MissingWork }
+                return try store.saveBundlePosition(parent: bundle, position: position, request: request)
+            }
+        }
     }
 
     func run<T: Sendable>(request: Request = Request(), _ operation: @escaping @Sendable (ProgressStore, Request) throws -> T) async throws -> T {
