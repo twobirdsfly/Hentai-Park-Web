@@ -17,8 +17,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
-      EXPECTED_CANDIDATE: d682c655de8743b4bc05e55f2b1f45ebeb68fa75
-      SUITE_SHA: 13cde2938a95185500d40778089cf06ad0a5d49984fac1cf5143a4d3a0f88bdd
+      EXPECTED_CANDIDATE: cb487b636af945d6ec9e9c88f8960c56ba6455b5
+      SUITE_SHA: 292654a3f3be19edc83a3df86a3da0a0d444f9dd162cc4cbd97781f3f9f73ef0
     steps:
       - name: 核对候选
         env:
@@ -38,7 +38,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run build
           pnpm --dir apps/browser-worker exec playwright install --with-deps chromium
-      - name: 核对五个业务套件及夹具
+      - name: 核对阅读和搜索套件及夹具
         env:
           PAYLOAD: ${{ inputs.suite }}
         run: |
@@ -49,7 +49,7 @@ jobs:
           data=gzip.decompress(base64.b64decode(os.environ['PAYLOAD'],validate=True))
           assert hashlib.sha256(data).hexdigest()==os.environ['SUITE_SHA']
           files=json.loads(data)
-          assert set(files)=={'web-download-scope.mjs','web-tavern-create.mjs','web-tavern-revisions.mjs','web-tavern-portrait.mjs','web-journal-selection.mjs','field-avatar.png'}
+          assert set(files)==set(['web-chapter-search.mjs', 'web-contents.mjs', 'web-notes.mjs', 'web-novel-position.mjs', 'web-novel-scroll.mjs', 'web-novel.mjs', 'web-reading-gestures.mjs', 'web-search-history.mjs', 'web-terminal.mjs', 'web-wake.mjs'])
           for name,encoded in files.items():(root/name).write_bytes(base64.b64decode(encoded,validate=True))
           PY
       - name: 逐批执行并保留完整断言
@@ -59,12 +59,42 @@ jobs:
           cd test/refactor/increment-498
           mkdir -p ci-proof
           overall=0
-          for name in web-download-scope web-tavern-create web-tavern-revisions web-tavern-portrait web-journal-selection; do
-            code=0
-            node "$name.mjs" > "ci-proof/$name.log" 2>&1 || code=$?
-            echo "$code" > "ci-proof/$name.exit"
-            if [ "$code" -ne 0 ]; then overall=1; fi
-          done
+          code=0
+          node web-novel.mjs --gestures > ci-proof/web-reading-gestures.log 2>&1 || code=$?
+          echo "$code" > ci-proof/web-reading-gestures.exit
+          if [ "$code" != 0 ]; then overall=1; fi
+          code=0
+          node web-novel.mjs --scroll > ci-proof/web-novel-scroll.log 2>&1 || code=$?
+          echo "$code" > ci-proof/web-novel-scroll.exit
+          if [ "$code" != 0 ]; then overall=1; fi
+          code=0
+          node web-novel.mjs --contents > ci-proof/web-contents.log 2>&1 || code=$?
+          echo "$code" > ci-proof/web-contents.exit
+          if [ "$code" != 0 ]; then overall=1; fi
+          code=0
+          node web-novel.mjs --notes > ci-proof/web-notes.log 2>&1 || code=$?
+          echo "$code" > ci-proof/web-notes.exit
+          if [ "$code" != 0 ]; then overall=1; fi
+          code=0
+          node web-novel.mjs --terminal > ci-proof/web-terminal.log 2>&1 || code=$?
+          echo "$code" > ci-proof/web-terminal.exit
+          if [ "$code" != 0 ]; then overall=1; fi
+          code=0
+          node web-novel.mjs --search > ci-proof/web-chapter-search.log 2>&1 || code=$?
+          echo "$code" > ci-proof/web-chapter-search.exit
+          if [ "$code" != 0 ]; then overall=1; fi
+          code=0
+          node web-novel.mjs --wake > ci-proof/web-wake.log 2>&1 || code=$?
+          echo "$code" > ci-proof/web-wake.exit
+          if [ "$code" != 0 ]; then overall=1; fi
+          code=0
+          node web-novel.mjs --position > ci-proof/web-novel-position.log 2>&1 || code=$?
+          echo "$code" > ci-proof/web-novel-position.exit
+          if [ "$code" != 0 ]; then overall=1; fi
+          code=0
+          node web-search-history.mjs > ci-proof/web-search-history.log 2>&1 || code=$?
+          echo "$code" > ci-proof/web-search-history.exit
+          if [ "$code" != 0 ]; then overall=1; fi
           exit "$overall"
       - name: 归集各任务原件和产物摘要
         if: always()
