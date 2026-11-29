@@ -231,6 +231,81 @@ public struct NovelPreferences: Decodable, Sendable {
 
 /// 页面或窗口拥有一个会话。核心调用不占主线程，关闭会话会等待已接受的调用退出。
 public actor ProgressSession {
+    public struct BackupPreferences: Decodable, Sendable {
+        public let autoBackupHours: Int?
+        public let autoBackupKeep: Int?
+    }
+
+    public var backupFolder: URL { directory.appendingPathComponent("backups", isDirectory: true) }
+
+    private func backupTimestamp() -> String {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "yyyyMMdd_HHmmss"
+        return format.string(from: Date())
+    }
+
+    public func backupPreferences() async throws -> BackupPreferences {
+        try await preferences(BackupPreferences.self)
+    }
+
+    public func updateBackupInterval(_ hours: Int) async throws {
+        guard [0, 12, 24, 72, 168].contains(hours) else { throw CocoaError(.coderInvalidValue) }
+        try await run { store, _ in try store.savePreference(name: "autoBackupHours", json: String(hours)) }
+        try await checkScheduledBackup()
+    }
+
+    public func updateBackupRetention(_ count: Int) async throws {
+        guard [1, 2, 3, 5, 10].contains(count) else { throw CocoaError(.coderInvalidValue) }
+        try await run { store, _ in try store.savePreference(name: "autoBackupKeep", json: String(count)) }
+    }
+
+    public func checkScheduledBackup() async throws {
+        let folder = backupFolder.path
+        let stamp = backupTimestamp()
+        _ = try await run { store, request in
+            try store.automaticBackupIfDue(directory: folder, timestamp: stamp, request: request)
+        }
+    }
+
+    public func createBackup(library: Bool, settings: Bool, sources: Bool, credentials: Bool) async throws {
+        guard library || settings || sources else { throw CocoaError(.coderInvalidValue) }
+        let folder = backupFolder.path
+        let stamp = backupTimestamp()
+        _ = try await run { store, request in
+            try store.createBackup(directory: folder, timestamp: stamp, scope: sources && credentials ? .withCredentials : .manual,
+                                  library: library, settings: settings, sources: sources, request: request)
+        }
+    }
+
+    public func localBackups() async throws -> [URL] {
+        let folder = backupFolder
+        return try await run { _, _ in
+            let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+            do {
+                return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
+                    .filter {
+                        guard $0.pathExtension == "parkbak" else { return false }
+                        let attributes = try $0.resourceValues(forKeys: keys)
+                        return attributes.isRegularFile == true && attributes.isSymbolicLink == false
+                    }
+                    .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+        }
+    }
+
+    public func deleteBackup(_ url: URL) async throws {
+        let folder = backupFolder.standardizedFileURL
+        try await run { _, _ in
+            guard url.isFileURL, url.pathExtension == "parkbak",
+                  url.standardizedFileURL.deletingLastPathComponent().path == folder.path,
+                  url.resolvingSymlinksInPath().path == folder.resolvingSymlinksInPath().appendingPathComponent(url.lastPathComponent).path,
+                  try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw CocoaError(.fileReadInvalidFileName)
+            }
+            try FileManager.default.removeItem(at: url)
+        }
+    }
     private struct Pending: Sendable {
         let request: Request
         let join: @Sendable () async -> Void

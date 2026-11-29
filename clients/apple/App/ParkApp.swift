@@ -455,6 +455,7 @@ private enum LibraryDestination {
     @State private var expandedDownloads = Set<LibraryWorkID>()
     @State private var presentedHistory: HistoryShelf.Scope?
     @State private var showingComicExports = false
+    @State private var scheduledBackupFailed = false
     private let labels = librarySections
     private let symbols = ["safari", "heart", "arrow.down.circle", "person.crop.circle"]
     @Environment(\.sizeCategory) private var textSize
@@ -533,6 +534,12 @@ private enum LibraryDestination {
             #if os(iOS)
             try? await notices.deliver(session)
             #endif
+            do {
+                try await session.checkScheduledBackup()
+                scheduledBackupFailed = false
+            } catch {
+                if !Task.isCancelled { scheduledBackupFailed = true }
+            }
             if let library = InstalledSources.library,
                let check = try? await session.checkFavorites(library, category: nil, force: false),
                (check.chapters ?? 0) > 0 { downloads.didEnqueue() }
@@ -764,7 +771,7 @@ private enum LibraryDestination {
         } else if case .recordings? = destination, let session = model.session {
             BroadcastRecordings(session: session, tr: access.tr, back: leaveChapter)
         } else if case .settings? = destination {
-            AppleSettingsPanel(access: access, session: model.session, back: leaveChapter)
+            AppleSettingsPanel(access: access, session: model.session, scheduledBackupFailed: scheduledBackupFailed, back: leaveChapter)
         } else if case .references(let domain, let sources)? = destination, let session = model.session,
                   let library = InstalledSources.library {
             ReferenceDirectory(session: session, library: library, domain: domain, sites: sources, locale: access.locale,
@@ -1614,6 +1621,122 @@ private struct HomeRefresh: ViewModifier {
     }
 }
 
+@MainActor private struct AppleBackupSettings: View {
+    let session: ProgressSession
+    let tr: (String) -> String
+    @State private var open = false
+    @State private var creating = false
+    @State private var removing: URL?
+    @State private var files: [URL] = []
+    @State private var hours = 24
+    @State private var copies = 3
+    @State private var library = true
+    @State private var settings = true
+    @State private var sources = true
+    @State private var credentials = false
+    @State private var busy = false
+    @State private var failed = false
+
+    private func refresh() async throws {
+        let prefs = try await session.backupPreferences()
+        hours = prefs.autoBackupHours ?? 24
+        copies = prefs.autoBackupKeep ?? 3
+        files = try await session.localBackups()
+    }
+    private func change(_ operation: @escaping () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        failed = false
+        Task {
+            defer { busy = false }
+            do { try await operation(); try await refresh() }
+            catch { failed = true }
+        }
+    }
+
+    var body: some View {
+        Section { Button(tr("备份与恢复")) { open = true } }
+            .sheet(isPresented: $open) {
+                VStack(alignment: .leading) {
+                    HStack {
+                        Text(tr("备份与恢复")).font(.headline)
+                        Spacer()
+                        Button(tr("完成")) { open = false }.disabled(busy)
+                    }.padding()
+                    List {
+                        Button(tr("创建备份")) {
+                            library = true; settings = true; sources = true; credentials = false
+                            creating = true
+                        }.accessibilityIdentifier("backup-create")
+                        Section {
+                            Picker(tr("自动备份"), selection: Binding(get: { hours }, set: { value in
+                                change { try await session.updateBackupInterval(value) }
+                            })) {
+                                ForEach([0, 12, 24, 72, 168], id: \.self) { value in
+                                    Text(tr([0:"关闭", 12:"每 12 小时", 24:"每天", 72:"每 3 天", 168:"每周"][value]!)).tag(value)
+                                }
+                            }.pickerStyle(.menu)
+                            Picker(tr("保留份数"), selection: Binding(get: { copies }, set: { value in
+                                change { try await session.updateBackupRetention(value) }
+                            })) {
+                                ForEach([1, 2, 3, 5, 10], id: \.self) { Text(String($0)).tag($0) }
+                            }.pickerStyle(.menu)
+                        }
+                        Section(header: Text(tr("本机备份"))) {
+                            ForEach(files, id: \.self) { url in
+                                VStack(alignment: .leading) {
+                                    Text(url.lastPathComponent).textSelection(.enabled)
+                                    HStack {
+                                        FileShareButton(url: url, label: tr("分享"))
+                                        Button(tr("删除"), role: .destructive) { removing = url }
+                                            .accessibilityIdentifier("backup-delete-" + url.lastPathComponent)
+                                    }.buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    }.disabled(busy)
+                    if busy { ProgressView().padding(.horizontal) }
+                    if failed { Text(tr("操作失败，请重试")).padding(.horizontal) }
+                }
+                #if os(macOS)
+                .frame(minWidth: 420, minHeight: 340)
+                #endif
+                .interactiveDismissDisabled(busy)
+                .task { do { try await refresh() } catch { failed = true } }
+                .alert(tr("删除备份？"), isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { url in
+                    Button(tr("删除"), role: .destructive) { change { try await session.deleteBackup(url) } }
+                    Button(tr("取消"), role: .cancel) {}
+                } message: { Text($0.lastPathComponent) }
+                .sheet(isPresented: $creating) {
+                    VStack(alignment: .leading) {
+                        Text(tr("备份内容")).font(.headline)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Toggle(tr("书库"), isOn: $library)
+                                Toggle(tr("应用设置"), isOn: $settings)
+                                Toggle(tr("站点列表与站点设置"), isOn: $sources)
+                                Toggle(tr("站点登录与确认状态"), isOn: $credentials).disabled(!sources)
+                                Text(tr("包含 Cookie、Token、插件私有数据和站点验证状态。文件未加密，请妥善保管；过期或绑定设备的会话可能需要重新验证。")).font(.footnote)
+                            }
+                        }
+                        HStack {
+                            Button(tr("取消"), role: .cancel) { creating = false }
+                            Spacer()
+                            Button(tr("创建备份")) {
+                                creating = false
+                                change { try await session.createBackup(library: library, settings: settings, sources: sources, credentials: credentials) }
+                            }.disabled(!library && !settings && !sources).accessibilityIdentifier("backup-create-confirm")
+                        }
+                    }.padding()
+                    .onChange(of: sources) { if !$0 { credentials = false } }
+                    #if os(macOS)
+                    .frame(minWidth: 380, minHeight: 330)
+                    #endif
+                }
+            }
+    }
+}
+
 @MainActor private struct AppleStorageSettings: View {
     let session: ProgressSession
     let tr: (String) -> String
@@ -1715,6 +1838,7 @@ private struct AppleSettingsForm<Content: View>: View {
 @MainActor private struct AppleSettingsPanel: View {
     @ObservedObject var access: LibraryAccess
     let session: ProgressSession?
+    let scheduledBackupFailed: Bool
     let back: () -> Void
     private let allCategories = Set(appleCategoryOptions.map { $0.id })
     private var categories: Set<String> {
@@ -1822,6 +1946,8 @@ private struct AppleSettingsForm<Content: View>: View {
             }
             if let session {
                 AppleStorageSettings(session: session, tr: access.tr)
+                AppleBackupSettings(session: session, tr: access.tr)
+                if scheduledBackupFailed { Text(access.tr("导出失败，请重试")) }
             }
             Section(header: Text(access.tr("语言"))) {
                 Picker(access.tr("界面语言"), selection: Binding(
