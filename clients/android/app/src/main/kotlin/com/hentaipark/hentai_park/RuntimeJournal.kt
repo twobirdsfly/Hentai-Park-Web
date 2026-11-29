@@ -42,7 +42,7 @@ internal object RuntimeJournal {
 
     fun start(context: Context) {
         root = File(context.filesDir, "park")
-        worker.execute { runCatching { initialize() } }
+        // 首次安装由书库先建立数据库，诊断写入须在书库就绪之后。
     }
 
     private fun initialize() {
@@ -105,7 +105,12 @@ internal object RuntimeJournal {
     }
 
     fun record(event: Event) {
-        worker.execute { runCatching { initialize(); if (!event.debug || current.active) append(event) } }
+        worker.execute {
+            if (File(root, "park.db").isFile) runCatching {
+                initialize()
+                if (!event.debug || current.active) append(event)
+            }
+        }
     }
 
     private fun append(event: Event) {

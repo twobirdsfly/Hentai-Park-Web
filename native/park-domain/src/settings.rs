@@ -137,7 +137,7 @@ pub fn valid(k: &str, v: &Value) -> bool {
         _ => true,
     }
 }
-pub fn normalize(settings: &mut Map<String, Value>) {
+pub fn normalize_search_history(settings: &mut Map<String, Value>) {
     if let Some(Value::Array(old)) = settings.remove("searchHistory") {
         let buckets = settings
             .entry("searchHistories")
@@ -161,6 +161,10 @@ pub fn normalize(settings: &mut Map<String, Value>) {
             .collect::<Vec<_>>()
             .into();
     }
+}
+
+pub fn normalize(settings: &mut Map<String, Value>) {
+    normalize_search_history(settings);
     let get = |k: &str| {
         settings
             .get(k)

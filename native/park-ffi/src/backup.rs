@@ -3,6 +3,14 @@ use park_storage::backup::{self, Scope};
 use std::{fs, path::Path, sync::Arc};
 
 #[derive(uniffi::Enum)]
+pub enum KeywordHistoryEdit {
+    Read,
+    Remember { term: String },
+    Remove { term: String },
+    Clear,
+}
+
+#[derive(uniffi::Enum)]
 pub enum BackupScope {
     Manual,
     WithCredentials,
@@ -252,6 +260,17 @@ impl ProgressStore {
         let _gate = park_storage::recovery::gate(&self.root, true)?;
         backup::set_preferences(&self.root,values)?;
         Ok(())
+    }
+
+    pub fn keyword_history(&self, scope: Vec<String>, edit: KeywordHistoryEdit) -> Result<Vec<String>, StorageError> {
+        let _gate = park_storage::recovery::gate(&self.root, !matches!(edit, KeywordHistoryEdit::Read))?;
+        let change = match &edit {
+            KeywordHistoryEdit::Read => backup::HistoryEdit::Read,
+            KeywordHistoryEdit::Remember { term } => backup::HistoryEdit::Remember(term),
+            KeywordHistoryEdit::Remove { term } => backup::HistoryEdit::Remove(term),
+            KeywordHistoryEdit::Clear => backup::HistoryEdit::Clear,
+        };
+        Ok(backup::search_history(&self.root, &scope, change)?)
     }
 
     pub fn remember_game_reply(&self, source: String) -> Result<(), StorageError> {

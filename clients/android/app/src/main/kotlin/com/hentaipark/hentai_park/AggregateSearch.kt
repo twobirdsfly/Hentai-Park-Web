@@ -1,6 +1,8 @@
 package com.hentaipark.hentai_park
 
 import androidx.activity.compose.BackHandler
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,8 +24,13 @@ import uniffi.park_ffi.*
 private data class SiteResults(val first: SearchFirstPage? = null, val busy: Boolean = false, val error: String? = null)
 
 @Composable
-internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,sites:List<JSONObject>,initialKeyword:String="",searchLabel:String="搜索"){
+internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,available:List<JSONObject>,initialKeyword:String="",searchLabel:String="搜索",initialDomain:String=""){
     val context=LocalContext.current
+    var domain by rememberSaveable { mutableStateOf(initialDomain) }
+    val bucket = remember(domain) { if (domain.isEmpty()) listOf("all") else listOf("domain",domain) }
+    val sites = available.filter { domain.isEmpty() || it.optString("category")==domain }
+    var showBlocked by rememberSaveable { mutableStateOf(false) }
+    var hidePreviews by rememberSaveable { mutableStateOf(false) }
     val siteReader = rememberSiteReader(prefs)
     val scope=rememberCoroutineScope()
     var input by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(initialKeyword)) }
@@ -43,7 +50,23 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,sites:L
     DisposableEffect(filter){onDispose{filter.close()}}
     var saveError by remember{mutableStateOf(false)}
     val list=androidx.compose.foundation.lazy.rememberLazyListState()
-    fun submit(terms: List<String> = listOf(input.text.trim())){
+    val serial=remember { Mutex() }
+    var history by remember(bucket) { mutableStateOf<List<String>>(emptyList()) }
+    val currentBucket by rememberUpdatedState(bucket)
+    suspend fun historyChange(edit: KeywordHistoryEdit) {
+        val selected=bucket
+        serial.withLock {
+            try {
+                val result=withContext(Dispatchers.IO) { store.keywordHistory(selected,edit) }
+                if (selected==currentBucket) history=result
+            } catch(cancel:CancellationException) { throw cancel }
+            catch(_:StorageException) { saveError=true }
+        }
+    }
+    LaunchedEffect(bucket) { historyChange(KeywordHistoryEdit.Read) }
+    fun submit(terms: List<String> = listOf(input.text.trim()), record: Boolean=true){
+        if (terms.isEmpty() || terms.first().isBlank()) return
+        if (record && !prefs.incognito) scope.launch { historyChange(KeywordHistoryEdit.Remember(terms.first())) }
         keywords=ArrayList(terms)
         term=terms.first()
         targets=sites.map{it.getString("key")}.filter{it !in prefs.aggregateExcluded}
@@ -77,19 +100,41 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,sites:L
         else { selectedSource=null;selectedId=null;siteQuery=null;fromGroup=false;preview=null }
     }
     val source=selectedSource
-    if(source!=null){key(source){SiteBrowser(store,prefs,source,selectedId,preview,initialSearch=siteQuery.orEmpty(),initialResults=if(fromGroup) active[source]?.first else null){preview=it;selectedId=it.optString("id")}};return}
+    if(source!=null){key(source){SiteBrowser(store,prefs,source,selectedId,preview,initialSearch=siteQuery.orEmpty(),initialResults=if(fromGroup) active[source]?.first else null,initialShowBlocked=fromGroup && showBlocked,initialHidePreviews=fromGroup && hidePreviews){preview=it;selectedId=it.optString("id")}};return}
     val suggestions = sites.filter{it.optBoolean("searchSuggestions") && it.getString("key") !in prefs.aggregateExcluded}
         .map { SuggestionSite(it.getString("key"), it.optString("name",it.getString("key"))) }
     SearchField(input, {input=it}, suggestions, prefs, true,label=searchLabel) { keyword, site ->
         if (site == null) submit(listOf(keyword))
         else { siteQuery=keyword;selectedSource=site;selectedId=null;preview=null }
     }
-    Row {
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal=8.dp)) {
+        SearchDomainChoice(prefs,domain) { next ->
+            if (domain!=next) {
+                domain=next;term="";keywords=arrayListOf();targets=emptyList();revision++
+            }
+        }
+        SearchVisibilityOptions(prefs,showBlocked,hidePreviews,{ showBlocked=it },{ hidePreviews=it })
         KeywordTranslationButton(input.text.trim(), prefs) { submit(it) }
         TextButton(onClick={settings=true}){Text(prefs.tr("站点"))}
     }
     if(saveError)Text(prefs.tr("保存失败，请重试"))
     LazyColumn(state=list){
+        if(term.isBlank() && !prefs.incognito && history.isNotEmpty()) {
+            item {
+                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                    Text(prefs.tr("最近搜索"),Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                    TextButton(onClick={ scope.launch { historyChange(KeywordHistoryEdit.Clear) } }) { Text(prefs.tr("清空")) }
+                }
+            }
+            items(history,key={ "history:"+it }) { word ->
+                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                    TextButton(modifier=Modifier.weight(1f),onClick={ input=TextFieldValue(word);submit(listOf(word)) }) { Text(word) }
+                    IconButton(onClick={ scope.launch { historyChange(KeywordHistoryEdit.Remove(word)) } }) {
+                        Icon(androidx.compose.ui.res.painterResource(R.drawable.delete_action),prefs.tr("删除 {value0}",mapOf("value0" to word)))
+                    }
+                }
+            }
+        }
         for(site in sites){
             val key=site.getString("key")
             if(key !in targets || term.isBlank())continue
@@ -104,7 +149,7 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,sites:L
                     state.busy -> LinearProgressIndicator(Modifier.fillMaxWidth())
                     state.error != null -> Failure(state.error,prefs::tr){searches.launch{load(key)}}
                     state.first != null -> {
-                        val rows = state.first.document.optJSONArray("items").objects().filter { filter.matchItem(key,it)==null }
+                        val rows = state.first.document.optJSONArray("items").objects().filter { (showBlocked || filter.matchItem(key,it)==null) && (!hidePreviews || !it.onlyPreviews()) }
                         if(rows.isEmpty()) Text(prefs.tr("没有找到相关作品"),Modifier.padding(horizontal=16.dp))
                         else {
                             var images by remember { mutableStateOf<SourceImages?>(null) }
@@ -137,7 +182,7 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,sites:L
                 }
             }}
         },confirmButton={TextButton(onClick={
-            scope.launch{try{prefs.aggregateScope(draft);saveError=false;settings=false;if(term.isNotBlank())submit(keywords)}
+            scope.launch{try{prefs.aggregateScope(draft);saveError=false;settings=false;if(term.isNotBlank())submit(keywords,record=false)}
                 catch(e:CancellationException){throw e}catch(_:Exception){saveError=true}}
         }){Text(prefs.tr("应用"))}},dismissButton={TextButton(onClick={settings=false}){Text(prefs.tr("取消"))}})
     }

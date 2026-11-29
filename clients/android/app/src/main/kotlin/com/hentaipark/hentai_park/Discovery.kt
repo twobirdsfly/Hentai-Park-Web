@@ -184,7 +184,7 @@ internal fun Discovery(store: ProgressStore, prefs: ReaderPreferences, initialSo
         }
         if(reverse){ReverseSearch(store,prefs,catalog);return@Column}
         if(aggregate){
-            AggregateSearch(store,prefs,catalog.filter{it.optBoolean("search") && !it.optBoolean("metadata") && it.optString("category") in prefs.homeDomains && (domain.isEmpty() || it.optString("category")==domain)})
+            AggregateSearch(store,prefs,catalog.filter{it.optBoolean("search") && !it.optBoolean("metadata") && it.optString("category") in prefs.homeDomains},initialDomain=domain)
             return@Column
         }
         if(special=="排行榜"){
@@ -197,7 +197,7 @@ internal fun Discovery(store: ProgressStore, prefs: ReaderPreferences, initialSo
             val keyword=metadataSearch
             if (keyword!=null) {
                 AggregateSearch(store,prefs,catalog.filter { it.optBoolean("metadata") && !it.optBoolean("rankingOnly") &&
-                    it.optBoolean("search") && it.optString("category")==domain },keyword,searchLabel="搜索作品资料")
+                    it.optBoolean("search") },keyword,searchLabel="搜索作品资料",initialDomain=domain)
                 return@Column
             }
             if(sites.isEmpty()) {
@@ -299,7 +299,7 @@ private fun DirectorySiteRow(site:JSONObject,prefs:ReaderPreferences,accounts:Mu
 }
 
 @Composable
-internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:String, id:String?, preview:JSONObject?, initialEpisode:String?=null,catalog:List<JSONObject> = emptyList(), initialSearch:String="", chart:RankingBoard?=null, chartOptions:String="{}", openChartSearch:((String)->Unit)?=null, chartDetails:((JSONObject)->Unit)?=null, metadataView:Boolean=false, metadataContext:JSONObject?=null, initialFilters:String="{}", searchLink:String?=null, initialFeed:String?=null, dedicatedSearch:Boolean=false, initialResults:SearchFirstPage?=null, select:(JSONObject)->Unit) {
+internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:String, id:String?, preview:JSONObject?, initialEpisode:String?=null,catalog:List<JSONObject> = emptyList(), initialSearch:String="", chart:RankingBoard?=null, chartOptions:String="{}", openChartSearch:((String)->Unit)?=null, chartDetails:((JSONObject)->Unit)?=null, metadataView:Boolean=false, metadataContext:JSONObject?=null, initialFilters:String="{}", searchLink:String?=null, initialFeed:String?=null, dedicatedSearch:Boolean=false, initialResults:SearchFirstPage?=null, initialShowBlocked:Boolean=false, initialHidePreviews:Boolean=false, select:(JSONObject)->Unit) {
     val context=LocalContext.current
     val siteReader = rememberSiteReader(prefs)
     var manifest by remember { mutableStateOf<JSONObject?>(null) }
@@ -352,7 +352,7 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
     BackHandler(rankingQuery!=null){rankingQuery=null}
     rankingQuery?.let{keyword->
         val domain=spec?.optString("category")?.ifBlank{null} ?: site.optString("category")
-        AggregateSearch(store,prefs,catalog.filter{it.optString("category")==domain && it.optBoolean("search") && !it.optBoolean("metadata")},keyword)
+        AggregateSearch(store,prefs,catalog.filter{it.optBoolean("search") && !it.optBoolean("metadata")},keyword,initialDomain=domain)
         return
     }
     val options=(if(searching) site.optJSONArray("searchFilters") else spec?.optJSONArray("options")).objects()
@@ -366,7 +366,13 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
         firstPage?.takeIf { query == it.terms.first() && filterText == "{}" }?.paging?.fork()
             ?: KeywordPages(keywords.takeIf { it.firstOrNull()==query } ?: listOf(query))
     }
-    var view by remember(keywordPages){mutableStateOf(emptyList<JSONObject>())}
+    var allRows by remember(keywordPages){mutableStateOf(emptyList<JSONObject>())}
+    var showBlocked by rememberSaveable { mutableStateOf(initialShowBlocked) }
+    var hidePreviews by rememberSaveable { mutableStateOf(initialHidePreviews) }
+    val view=remember(allRows,filter,searching,showBlocked,hidePreviews) {
+        allRows.filter { row -> (searching && showBlocked || filter.matchItem(source,row)==null) &&
+            (!searching || !hidePreviews || !row.onlyPreviews()) }
+    }
     var page by remember(keywordPages){mutableIntStateOf(1)}
     var cursor by remember(keywordPages){mutableStateOf<String?>(null)}
     var offset by remember(keywordPages){mutableIntStateOf(0)}
@@ -451,14 +457,12 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
                 if (method==BrowseMethod.METADATA_SEARCH) JSONObject().put("items",JSONArray(raw)) else JSONObject(raw)
             }
             val fresh=(result.optJSONArray("items").objects() + result.optJSONArray("sections").objects().flatMap { it.optJSONArray("items").objects() })
-                .filter { v ->
-                    filter.matchItem(source,v)==null
-                }
+
             offset+=result.optJSONArray("items")?.length() ?: 0
             val next=if(result.isNull("cursor")) null else result.optString("cursor")
             more=result.optBoolean("hasNext") && (next==null || next!=cursor)
             cursor=next
-            view=((if(page==1) emptyList() else view)+fresh).distinctBy { it.optString("id").ifBlank {it.optString("workId").ifBlank {it.toString()}} }
+            allRows=((if(page==1) emptyList() else allRows)+fresh).distinctBy { it.optString("id").ifBlank {it.optString("workId").ifBlank {it.toString()}} }
             delivered=page to retry
         } catch(e:CancellationException){throw e}
         catch(e:Exception){problem=sourceMessage(e)}
@@ -525,6 +529,7 @@ internal fun SiteBrowser(store:ProgressStore, prefs:ReaderPreferences, source:St
                 else JSONObject().put("feed",feed).put("options",values).put("common",shared)).toString()
         }) { Text(prefs.tr("相册")) }
     }
+    if (searching) SearchVisibilityOptions(prefs,showBlocked,hidePreviews,{ showBlocked=it },{ hidePreviews=it })
     LazyColumn(state=list){
         items(view){item->
             val key=if(ranking) item.optString("workId").ifBlank {item.optString("id")} else item.optString("id")

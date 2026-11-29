@@ -42,6 +42,59 @@ pub fn set_preferences(root: &Path, values: impl IntoIterator<Item = (String, Va
     store_json(root, "settings.json", &current.into())
 }
 
+pub enum HistoryEdit<'a> {
+    Read,
+    Remember(&'a str),
+    Remove(&'a str),
+    Clear,
+}
+
+/// 同一把恢复锁覆盖桶的读取和写回，保留其他站点、分类和应用偏好。
+pub fn search_history(root: &Path, scope: &[String], edit: HistoryEdit<'_>) -> Result<Vec<String>> {
+    match scope {
+        [all] if all == "all" => {}
+        [kind, id] if matches!(kind.as_str(), "source" | "domain") && !id.is_empty() => {}
+        _ => return Err(Error::Invalid),
+    }
+    ready(root)?;
+    let file = root.join("settings.json");
+    let mut settings = object(read_json(&file)?)?;
+    let private = settings.get("incognito").and_then(Value::as_bool) == Some(true);
+    // 旧格式和分区历史可能同时存在。拒绝损坏的数据，保留原文件供恢复。
+    for key in ["searchHistory", "searchHistories"] {
+        if settings.get(key).is_some_and(|value| !park_domain::settings::valid(key, value)) {
+            return Err(Error::Invalid);
+        }
+    }
+    park_domain::settings::normalize_search_history(&mut settings);
+    let key = serde_json::to_string(scope)?;
+    let mut buckets = object(settings.get("searchHistories").cloned())?;
+    let mut entries: Vec<String> = match buckets.get(&key) {
+        Some(value) => serde_json::from_value(value.clone())?,
+        None => Vec::new(),
+    };
+    let original = entries.clone();
+    match edit {
+        HistoryEdit::Read => return Ok(entries),
+        HistoryEdit::Remember(term) if !private && !term.trim().is_empty() => {
+            let term = term.trim();
+            entries.retain(|word| word != term);
+            entries.insert(0,term.to_owned());
+            entries.truncate(30);
+        }
+        HistoryEdit::Remember(_) => return Ok(entries),
+        HistoryEdit::Remove(term) => entries.retain(|word| word != term),
+        HistoryEdit::Clear => entries.clear(),
+    }
+    if entries != original {
+        if entries.is_empty() { buckets.remove(&key); }
+        else { buckets.insert(key,serde_json::to_value(&entries)?); }
+        settings.insert("searchHistories".into(),Value::Object(buckets));
+        store_json(root,"settings.json",&Value::Object(settings))?;
+    }
+    Ok(entries)
+}
+
 pub fn add_blocked_tag(root: &Path, tag: String) -> Result<Vec<String>> {
     set_membership(root, "blockedTags", tag, true)
 }

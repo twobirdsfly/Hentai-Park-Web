@@ -17,6 +17,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -361,10 +362,28 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
             }
             if(!metadata){
                 summary?.let { snapshot ->
+                    var editingCategories by rememberSaveable(source,id) { mutableStateOf(false) }
+                    if (editingCategories && favorite) {
+                        FavoriteCategories(store,prefs,source,id,{ editingCategories=false },"设置分类") { categories ->
+                            withContext(Dispatchers.IO) { store.favoriteWithCategories(source,snapshot.toString(),categories) }
+                            editingCategories=false
+                        }
+                    }
                     WorkFavoriteAction(store,prefs,source,id,snapshot,favorite,catalog,{favorite=it},navigate) { enabled,toggle ->
-                        DetailIconButton(enabled=enabled,onClick=toggle) {
-                            Icon(androidx.compose.ui.res.painterResource(if(favorite) R.drawable.favorites_selected else R.drawable.nav_favorites),
-                                prefs.tr(if(favorite) "取消应用内收藏" else "应用内收藏"))
+                        if (favorite) {
+                            val shape=androidx.compose.foundation.shape.CircleShape
+                            Box(Modifier.size(48.dp).combinedClickable(enabled=enabled,
+                                role=androidx.compose.ui.semantics.Role.Button,
+                                onLongClickLabel=prefs.tr("设置分类"),onLongClick={ editingCategories=true },onClick=toggle),
+                                contentAlignment=Alignment.Center) {
+                                Surface(shape=shape,color=MaterialTheme.colorScheme.secondaryContainer) {
+                                    Box(Modifier.size(40.dp),contentAlignment=Alignment.Center) {
+                                        Icon(androidx.compose.ui.res.painterResource(R.drawable.favorites_selected),prefs.tr("取消应用内收藏"))
+                                    }
+                                }
+                            }
+                        } else DetailIconButton(enabled=enabled,onClick=toggle) {
+                            Icon(androidx.compose.ui.res.painterResource(R.drawable.nav_favorites),prefs.tr("应用内收藏"))
                         }
                     }
                 }

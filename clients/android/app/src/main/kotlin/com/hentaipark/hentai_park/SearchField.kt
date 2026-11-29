@@ -162,18 +162,34 @@ internal fun SearchField(
             catch (_: Exception) { /* 单站候选失败不妨碍其他站或正式搜索。 */ }
         }
     }
+    var clipboardError by remember { mutableStateOf<String?>(null) }
     fun search(keyword: String, site: String?) {
+        clipboardError=null
         focus.clearFocus()
         submit(keyword, site)
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(value, change, singleLine = true, label = { Text(prefs.tr(label)) },
+        OutlinedTextField(value, { clipboardError=null;change(it) }, singleLine = true, label = { Text(prefs.tr(label)) },
+            trailingIcon=if (showSource) ({
+                if (value.text.isEmpty()) TextButton(onClick={
+                    try {
+                        val clip=context.getSystemService(android.content.ClipboardManager::class.java).primaryClip
+                        val word=clip?.takeIf { it.itemCount>0 }?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+                        if (word.isEmpty()) clipboardError="剪贴板没有可粘贴的文字"
+                        else { change(TextFieldValue(word,androidx.compose.ui.text.TextRange(word.length)));search(word,null) }
+                    } catch (_: SecurityException) { clipboardError="无法读取剪贴板，请重试或使用系统粘贴菜单" }
+                }) { Text(prefs.tr("粘贴")) }
+                else IconButton(onClick={ change(TextFieldValue());clipboardError=null }) {
+                    Icon(androidx.compose.ui.res.painterResource(R.drawable.close_action),prefs.tr("清空"))
+                }
+            }) else null,
             modifier = Modifier.weight(1f).then(focusOnEntry?.let { Modifier.focusRequester(it) } ?: Modifier)
                 .onFocusChanged { focused = it.isFocused },
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { if (value.composition?.collapsed != false) search(value.text.trim(), null) }))
         TextButton(onClick = { search(value.text.trim(), null) }) { Text(prefs.tr("搜索")) }
     }
+    clipboardError?.let { Text(prefs.tr(it),Modifier.padding(horizontal=12.dp),color=MaterialTheme.colorScheme.error) }
     val rows = buildList {
         for (index in 0 until if (showSource) 10 else 20) for (site in sites) {
             results[site.key]?.getOrNull(index)?.let { if (size < 20) add(it) }
