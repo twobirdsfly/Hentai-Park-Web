@@ -260,6 +260,7 @@ struct ParkApp: App {
     @State private var windowID = UUID()
     @State private var group = 0
     @State private var destination: LibraryDestination?
+    @State private var novelAnchor: NovelReaderAnchor?
     @Environment(\.scenePhase) private var phase
     #if os(macOS)
     @EnvironmentObject private var desktop: DesktopActivation
@@ -798,7 +799,7 @@ private enum LibraryDestination {
             } else if work.media == "novel" {
                 NovelReader(session: session, key: key, work: work, incognito: access.privacy?.incognito == true,
                              locale: access.locale, showBack: showBack, tr: access.tr, back: leaveChapter, library:online,
-                             changeChapter: { destination = .chapter($0) }).id(key)
+                             changeChapter: { destination = .chapter($0) }, navigationAnchor: $novelAnchor).id(key)
             } else if work.media == "voice", let online {
                 StoredVoiceReader(session: session, library: online, key: key,
                     title: work.chapters.first { $0.id == key.chapterId }?.title ?? work.title,

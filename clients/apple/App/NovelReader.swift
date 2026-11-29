@@ -2,6 +2,11 @@ import AVFoundation
 import CoreText
 import ParkCore
 import SwiftUI
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 private struct ChapterMatch: Identifiable {
   let id: Int
@@ -145,6 +150,16 @@ private enum NovelFailure {
   }
 }
 
+struct NovelReaderAnchor {
+  let key: ChapterKey
+  let offset: Int32
+}
+
+private enum NovelNotePanel: String, Identifiable {
+  case list, bookmark, selection
+  var id: Self { self }
+}
+
 @MainActor struct NovelReader: View {
   let session: ProgressSession
   let key: ChapterKey
@@ -156,6 +171,7 @@ private enum NovelFailure {
   let back: () -> Void
   var library: SourceLibrary? = nil
   var changeChapter: ((ChapterKey) -> Void)?
+  @Binding var navigationAnchor: NovelReaderAnchor?
   @State private var showingDirectory = false
   @State private var chapterFilter = ""
   @State private var descending = false
@@ -172,7 +188,7 @@ private enum NovelFailure {
   @ScaledMetric(relativeTo: .body) private var fontScale: CGFloat = 1
   @State private var searchingChapter = false
   @State private var query = ""
-  @State private var notes = false
+  @State private var notePanel: NovelNotePanel?
   @State private var error: NovelFailure?
   @State private var retry = 0
   @State private var pending: Task<Void, Never>?
@@ -230,7 +246,9 @@ private enum NovelFailure {
             Menu(tr("页边距")) {
               ForEach([8,12,16,20,24,32,40,48],id: \.self) { n in Button(String(n)) { updateStyle(.margin(Double(n))) } }
             }
-            Button(tr("书签与标注")) { notes = true }
+            Button(tr("添加书签")) { notePanel = .bookmark }
+            Button(tr("添加标注")) { notePanel = .selection }
+            Button(tr("书签与标注")) { notePanel = .list }
             if !document.translation.isEmpty {
               ForEach(modes.indices, id: \.self) { i in
                 Button(tr(modes[i].1)) { switchMode(modes[i].0) }
@@ -312,12 +330,13 @@ private enum NovelFailure {
     .task(id: retry) { await load() }
     .onDisappear {
       pending?.cancel()
+      if navigationAnchor?.key == key { navigationAnchor = nil }
       speech.stop()
     }
     .onChange(of: phase) { if $0 != .active { speech.stop() } }
     .onChange(of: obscured) {
       if $0 {
-        notes = false
+        notePanel = nil
         speech.stop()
       }
     }
@@ -371,23 +390,27 @@ private enum NovelFailure {
         .frame(minWidth: 360, minHeight: 320)
       #endif
     }
-    .sheet(isPresented: $notes) {
-      VStack {
-        Text(tr("书签与标注")).font(.headline)
-        if document?.notes.isEmpty == true { Text(tr("暂无书签与标注")) }
-        List(document?.notes ?? [], id: \.id) { note in
-          Button {
-            notes = false
+    .sheet(item: $notePanel) { panel in
+      if let view, let document {
+        let font = CGFloat(fontSize) * fontScale
+        let start = cursor > 0 && Int(cursor) == text.length
+          ? NovelPage(text: text, cursor: Int(cursor), box: viewport, fontSize: font, style: style, backwards: true).next
+          : Int(cursor)
+        let page = NovelPage(text: text, cursor: start, box: viewport, fontSize: font, style: style)
+        NovelNotesView(session: session, key: key, work: work, panel: panel,
+                       page: page.content, original: document.text, pageStart: start, anchor: sourcePosition,
+                       presentation: view, tr: tr, close: { notePanel = nil }) { note in
+          if note.chapterId == key.chapterId {
+            notePanel = nil
             jump(Int32(clamping: note.offset))
-          } label: {
-            VStack(alignment: .leading) {
-              Text(note.quote)
-              if !note.note.isEmpty { Text(note.note).font(.caption) }
-            }
+          } else if let changeChapter {
+            let next = ChapterKey(source: key.source, workId: key.workId, chapterId: note.chapterId)
+            navigationAnchor = NovelReaderAnchor(key: next, offset: Int32(clamping: note.offset))
+            notePanel = nil
+            changeChapter(next)
           }
         }
-        Button(tr("返回")) { notes = false }
-      }.padding()
+      }
     }
   }
 
@@ -430,6 +453,7 @@ private enum NovelFailure {
       style = settings
       sourcePosition = Int32(
         clamping: saved?.pageIndex ?? (work.historyChapter == key.chapterId ? work.historyPage : 0))
+      if let requested = navigationAnchor, requested.key == key { sourcePosition = requested.offset }
       let length = (body.text as NSString).length
       sourcePosition = Int32(clamping: min(length, max(0, Int(sourcePosition))))
       updated = saved?.pageUpdatedMs ?? 0
@@ -442,6 +466,7 @@ private enum NovelFailure {
       }
       document = body
       try render(body, mode)
+      if navigationAnchor?.key == key { navigationAnchor = nil }
     } catch { if !Task.isCancelled { self.error = .load } }
   }
 
@@ -518,3 +543,181 @@ private enum NovelFailure {
     }
   }
 }
+
+@MainActor private struct NovelNotesView: View {
+  let session: ProgressSession
+  let key: ChapterKey
+  let work: LibraryWork
+  let panel: NovelNotePanel
+  let page: String
+  let original: String
+  let pageStart: Int
+  let anchor: Int32
+  let presentation: NovelPresentation
+  let tr: (String) -> String
+  let close: () -> Void
+  let go: (NovelNote) -> Void
+  @State private var rows: [NovelNote] = []
+  @State private var editing: NovelNote?
+  @State private var removing: NovelNote?
+  @State private var draft = ""
+  @State private var selection = NSRange(location: 0, length: 0)
+  @State private var identifier = UUID().uuidString
+  @State private var busy = false
+  @State private var message: String?
+
+  private var sourceRange: NSRange? {
+    let body = original as NSString
+    if panel == .bookmark {
+      let at = min(max(Int(anchor), 0), body.length)
+      return NSRange(location: at, length: min(60, body.length - at))
+    }
+    guard selection.location != NSNotFound, selection.length > 0,
+          NSMaxRange(selection) <= (page as NSString).length else { return nil }
+    let start = Int(presentation.source(offset: Int32(clamping: pageStart + selection.location)))
+    let end = Int(presentation.source(offset: Int32(clamping: pageStart + NSMaxRange(selection))))
+    guard start >= 0, end > start, end <= body.length else { return nil }
+    return body.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start))
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(tr(editing != nil ? "编辑标注" : panel == .list ? "书签与标注" : panel == .selection ? "添加标注" : "添加书签")).font(.headline)
+      if let message { Text(tr(message)).foregroundStyle(.secondary) }
+      if panel == .list && editing == nil {
+        if rows.isEmpty && message == nil { Text(tr("暂无书签与标注")) }
+        List(rows, id: \.id) { row in
+          VStack(alignment: .leading, spacing: 6) {
+            Button {
+              guard work.chapters.contains(where: { $0.id == row.chapterId }) || row.chapterId == key.chapterId else {
+                message = "章节不可用"; return
+              }
+              go(row)
+            } label: {
+              VStack(alignment: .leading) {
+                Text(work.chapters.first(where: { $0.id == row.chapterId })?.title ?? row.chapterId).font(.caption)
+                Text(row.quote).lineLimit(2)
+                if !row.note.isEmpty { Text(row.note) }
+              }
+            }
+            .accessibilityLabel(row.note.isEmpty ? (row.quote.isEmpty ? row.chapterId : row.quote) : row.note)
+            .accessibilityValue(work.chapters.first(where: { $0.id == row.chapterId })?.title ?? row.chapterId)
+            HStack {
+              Button(tr("编辑标注")) { editing = row; draft = row.note; message = nil }
+              Button(tr("删除"), role: .destructive) { removing = row }
+            }
+          }.buttonStyle(.borderless)
+        }
+        if message != nil { Button(tr("重试")) { Task { await refresh() } } }
+        Button(tr("返回"), action: close).keyboardShortcut(.cancelAction)
+      } else {
+        if panel == .selection {
+          NoteTextSelection(text: page, range: $selection).frame(minHeight: 100)
+        } else if let editing {
+          Text(editing.quote).lineLimit(3)
+        } else if let range = sourceRange {
+          Text((original as NSString).substring(with: (original as NSString).rangeOfComposedCharacterSequences(for: range))).lineLimit(3)
+        }
+        TextField(tr("备注"), text: $draft).textFieldStyle(.roundedBorder)
+        HStack {
+          Button(tr("取消")) {
+            if editing != nil { editing = nil; draft = ""; message = nil; Task { await refresh() } }
+            else { close() }
+          }.keyboardShortcut(.cancelAction)
+          Button(tr("保存")) { Task { await save() } }.disabled(editing == nil && sourceRange == nil)
+        }
+      }
+    }.padding().disabled(busy)
+    .task { if panel == .list { await refresh() } }
+    .alert(tr("删除"), isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { note in
+      Button(tr("删除"), role: .destructive) { Task { await remove(note) } }
+      Button(tr("取消"), role: .cancel) {}
+    } message: { note in Text(note.note.isEmpty ? note.quote : note.note) }
+    #if os(macOS)
+      .frame(minWidth: 380, minHeight: 280)
+    #endif
+  }
+
+  private func refresh() async {
+    do { rows = try await session.workNotes(key); message = nil }
+    catch { message = "加载失败" }
+  }
+
+  private func save() async {
+    guard !busy else { return }
+    let prior = editing
+    let time = Int64(Date().timeIntervalSince1970 * 1000)
+    let entry: NovelNote
+    if let prior {
+      guard prior.time < 8_640_000_000_000_000 else { message = "保存失败，请重试"; return }
+      entry = NovelNote(id: prior.id, uid: prior.uid, chapterId: prior.chapterId, offset: prior.offset,
+                        quote: prior.quote, note: draft, time: max(time, prior.time + 1))
+    } else if let range = sourceRange {
+      let body = original as NSString
+      let quote = range.length > 0 ? body.substring(with: body.rangeOfComposedCharacterSequences(for: range)) : ""
+      entry = NovelNote(id: identifier, uid: key.source + ":" + key.workId, chapterId: key.chapterId,
+                        offset: Int64(range.location), quote: quote, note: draft, time: time)
+    } else { return }
+    busy = true
+    defer { busy = false }
+    do {
+      let target = ChapterKey(source: key.source, workId: key.workId, chapterId: entry.chapterId)
+      try await session.changeNote(entry, in: target, previous: prior?.time)
+      if prior == nil { close() } else { editing = nil; draft = ""; await refresh() }
+    } catch { message = "保存失败，请重试" }
+  }
+
+  private func remove(_ note: NovelNote) async {
+    guard !busy else { return }
+    busy = true
+    defer { busy = false }
+    do {
+      let target = ChapterKey(source: key.source, workId: key.workId, chapterId: note.chapterId)
+      try await session.changeNote(note, in: target, previous: note.time, delete: true)
+      await refresh()
+    } catch { message = "保存失败，请重试" }
+  }
+}
+
+#if os(iOS)
+private struct NoteTextSelection: UIViewRepresentable {
+  let text: String
+  @Binding var range: NSRange
+  final class Coordinator: NSObject, UITextViewDelegate {
+    let parent: NoteTextSelection
+    init(_ parent: NoteTextSelection) { self.parent = parent }
+    func textViewDidChangeSelection(_ textView: UITextView) { parent.range = textView.selectedRange }
+  }
+  func makeCoordinator() -> Coordinator { Coordinator(self) }
+  func makeUIView(context: Context) -> UITextView {
+    let view = UITextView()
+    view.text = text; view.isEditable = false; view.isSelectable = true
+    view.font = .preferredFont(forTextStyle: .body); view.adjustsFontForContentSizeCategory = true
+    view.delegate = context.coordinator
+    return view
+  }
+  func updateUIView(_ view: UITextView, context: Context) {}
+}
+#elseif os(macOS)
+private struct NoteTextSelection: NSViewRepresentable {
+  let text: String
+  @Binding var range: NSRange
+  final class Coordinator: NSObject, NSTextViewDelegate {
+    let parent: NoteTextSelection
+    init(_ parent: NoteTextSelection) { self.parent = parent }
+    func textViewDidChangeSelection(_ notification: Notification) {
+      if let view = notification.object as? NSTextView { parent.range = view.selectedRange() }
+    }
+  }
+  func makeCoordinator() -> Coordinator { Coordinator(self) }
+  func makeNSView(context: Context) -> NSScrollView {
+    let scroll = NSTextView.scrollableTextView()
+    if let view = scroll.documentView as? NSTextView {
+      view.string = text; view.isEditable = false; view.isSelectable = true
+      view.font = .systemFont(ofSize: NSFont.systemFontSize); view.delegate = context.coordinator
+    }
+    return scroll
+  }
+  func updateNSView(_ view: NSScrollView, context: Context) {}
+}
+#endif

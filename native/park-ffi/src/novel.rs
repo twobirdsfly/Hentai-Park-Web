@@ -1,5 +1,5 @@
 use crate::{offline::asset, ChapterKey, ProgressStore, StorageError};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, io::ErrorKind};
 
@@ -63,7 +63,7 @@ impl NovelPresentation {
     }
 }
 
-#[derive(uniffi::Record, Deserialize)]
+#[derive(uniffi::Record, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NovelNote {
     pub id: String,
@@ -84,6 +84,48 @@ pub(crate) struct ChapterText {
 
 #[uniffi::export]
 impl ProgressStore {
+    pub fn novel_work_notes(&self, source: String, work_id: String) -> Result<Vec<NovelNote>, StorageError> {
+        self.work_notes(&source, &work_id)
+    }
+
+    /// 用原时间戳保护多窗口编辑。更新只能改备注，删除只能命中原作品原章节。
+    pub fn change_novel_note(
+        &self, key: ChapterKey, entry: NovelNote, expected_time: Option<i64>, delete: bool,
+    ) -> Result<(), StorageError> {
+        let uid = format!("{}:{}", key.source, key.work_id);
+        if entry.uid != uid || entry.chapter_id != key.chapter_id || entry.id.is_empty()
+            || entry.offset < 0 || entry.time.unsigned_abs() > 8_640_000_000_000_000 {
+            return Err(StorageError::InvalidProgress);
+        }
+        let _gate = park_storage::recovery::gate(&self.root, true)?;
+        let db = self.lock()?;
+        park_storage::recovery::recover(&self.root, &db, None)?;
+        let mut rows = self.note_rows()?;
+        let indices: Vec<usize> = rows.iter().enumerate()
+            .filter(|(_, r)| r["id"].as_str() == Some(&entry.id))
+            .map(|(i, _)| i).collect();
+        match (indices.as_slice(), expected_time, delete) {
+            ([], None, false) => rows.push(serde_json::to_value(entry).map_err(|_| StorageError::InvalidProgress)?),
+            ([i], Some(time), _) => {
+                let row = &mut rows[*i];
+                if row["uid"].as_str() != Some(&uid) || row["chapterId"].as_str() != Some(&key.chapter_id)
+                    || row["time"].as_i64() != Some(time) { return Err(StorageError::Conflict); }
+                if delete { rows.remove(*i); }
+                else {
+                    if entry.time <= time { return Err(StorageError::Conflict); }
+                    row["note"] = entry.note.into();
+                    row["time"] = entry.time.into();
+                }
+            }
+            _ => return Err(StorageError::Conflict),
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(&self.root).map_err(|_| StorageError::IoFailure)?;
+        serde_json::to_writer(&mut temp, &rows).map_err(|_| StorageError::IoFailure)?;
+        temp.as_file().sync_all().map_err(|_| StorageError::IoFailure)?;
+        temp.persist(self.root.join("reading_notes.json")).map_err(|_| StorageError::IoFailure)?;
+        Ok(())
+    }
+
     pub fn offline_novel(
         &self,
         key: ChapterKey,
@@ -100,6 +142,26 @@ impl ProgressStore {
 }
 
 impl ProgressStore {
+    fn note_rows(&self) -> Result<Vec<serde_json::Value>, StorageError> {
+        match fs::File::open(self.root.join("reading_notes.json")) {
+            Ok(file) => serde_json::from_reader(file).map_err(|_| StorageError::IoFailure),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(_) => Err(StorageError::IoFailure),
+        }
+    }
+    fn work_notes(&self, source: &str, work_id: &str) -> Result<Vec<NovelNote>, StorageError> {
+        let uid = format!("{source}:{work_id}");
+        let mut by_id = std::collections::BTreeMap::new();
+        for note in self.note_rows()?.into_iter().filter_map(|r| serde_json::from_value::<NovelNote>(r).ok()) {
+            if note.offset >= 0 && note.time.unsigned_abs() <= 8_640_000_000_000_000 {
+                by_id.insert(note.id.clone(), note);
+            }
+        }
+        let mut notes: Vec<_> = by_id.into_values().filter(|n| n.uid == uid).collect();
+        notes.sort_by_key(|n| std::cmp::Reverse(n.time));
+        Ok(notes)
+    }
+
     pub(crate) fn novel_document(
         &self,
         key: &ChapterKey,
@@ -117,29 +179,8 @@ impl ProgressStore {
         if text.is_empty() {
             return Err(StorageError::InvalidDownload);
         }
-        let uid = format!("{}:{}", key.source, key.work_id);
-        let mut notes = match fs::read(self.root.join("reading_notes.json")) {
-            Ok(bytes) => {
-                let rows: Vec<serde_json::Value> =
-                    serde_json::from_slice(&bytes).map_err(|_| StorageError::IoFailure)?;
-                let mut notes = std::collections::BTreeMap::new();
-                for note in rows
-                    .into_iter()
-                    .filter_map(|r| serde_json::from_value::<NovelNote>(r).ok())
-                {
-                    if note.offset >= 0 && note.time.unsigned_abs() <= 8_640_000_000_000_000 {
-                        notes.insert(note.id.clone(), note);
-                    }
-                }
-                notes
-                    .into_values()
-                    .filter(|n| n.uid == uid && n.chapter_id == key.chapter_id)
-                    .collect::<Vec<_>>()
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-            Err(_) => return Err(StorageError::IoFailure),
-        };
-        notes.sort_by_key(|n| std::cmp::Reverse(n.time));
+        let notes = self.work_notes(&key.source, &key.work_id)?
+            .into_iter().filter(|n| n.chapter_id == key.chapter_id).collect();
         let cache_key = serde_json::to_string(&[text.as_str(), locale, engine])
             .map_err(|_| StorageError::InvalidDownload)?;
         let cache = self.root.join(format!(

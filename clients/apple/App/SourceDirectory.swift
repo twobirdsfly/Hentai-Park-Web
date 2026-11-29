@@ -784,6 +784,7 @@ private enum DetailDestination: Hashable, Identifiable {
   @State private var detail: SiteWork?
   @State private var work: LibraryWork?
   @State private var chapter: ChapterKey?
+  @State private var novelAnchor: NovelReaderAnchor?
   @State private var previewPage: Int?
   @State private var previewsExpanded = false
   @State private var previewPager = PreviewPager()
@@ -845,7 +846,7 @@ private enum DetailDestination: Hashable, Identifiable {
         NovelReader(
           session: session, key: chapter, work: work, incognito: incognito, locale: locale,
           showBack: true, tr: tr,
-          back: { self.chapter = nil }, library: library, changeChapter: { self.chapter = $0 }
+          back: { self.chapter = nil }, library: library, changeChapter: { self.chapter = $0 }, navigationAnchor: $novelAnchor
         ).id(chapter)
       } else if work.media == "video" {
         MovieReader(

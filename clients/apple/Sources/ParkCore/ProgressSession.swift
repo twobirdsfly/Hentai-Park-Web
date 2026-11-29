@@ -617,6 +617,17 @@ public actor ProgressSession {
         try await run { store, _ in try store.offlineNovel(key: key, locale: locale, engine: engine) }
     }
 
+    public func workNotes(_ key: ChapterKey) async throws -> [NovelNote] {
+        try await run { store, _ in try store.novelWorkNotes(source: key.source, workId: key.workId) }
+    }
+
+    public func changeNote(_ entry: NovelNote, in key: ChapterKey,
+                           previous: Int64?, delete: Bool = false) async throws {
+        try await run { store, _ in
+            try store.changeNovelNote(key: key, entry: entry, expectedTime: previous, delete: delete)
+        }
+    }
+
     public func setNovelFontSize(_ size: Double) async throws {
         guard size.isFinite, (12...42).contains(size) else { throw CocoaError(.fileWriteUnknown) }
         try await run { store, _ in try store.savePreference(name: "novelFontSize", json: String(size)) }
