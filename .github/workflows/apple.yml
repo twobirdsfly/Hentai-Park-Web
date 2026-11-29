@@ -9,7 +9,7 @@ permissions:
   actions: read
 env:
   EXPECTED_CANDIDATE: d07336f79f2106dade67b390186e3309cf95cdc1
-  SUITE_SHA: bee3c41acaca147880fe7592f6ebfe6caafb3b423a10ed33dc6a2e1ccbd7f928
+  SUITE_SHA: a7bdbdfcb11d88f7407df3d761c3c0963e7f2018ef30cd7497ca4780d3bcd0e0
   PACKAGING_RUN: "46245012735"
   PACKAGING_FLOW: "f2a32ea7fa00d5d0f23fb549f17f79d088610b4d"
   PACKAGED_APK: "26a5cf641afacf196e54b2d696ceb774dfcd149f0948942b789e0ee4b7480d77"
@@ -74,8 +74,7 @@ jobs:
             if [ "$tick" = 180 ]; then tail -80 "$diag"; adb devices -l; exit 1; fi
             sleep 3
           done
-          adb -s emulator-5554 root
-          adb -s emulator-5554 wait-for-device
+          timeout 90 adb -s emulator-5554 wait-for-device
           adb -s emulator-5554 shell input keyevent 82
       - name: 从正式入口逐批验证并复读结果
         run: python -X utf8 test/refactor/increment-498/android-ci-device.py
