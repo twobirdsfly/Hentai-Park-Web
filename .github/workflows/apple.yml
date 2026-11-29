@@ -6,49 +6,15 @@ on:
       suite: {description: 受摘要约束的本轮驱动, required: true, type: string}
 permissions:
   contents: read
+  actions: read
 env:
   EXPECTED_CANDIDATE: d07336f79f2106dade67b390186e3309cf95cdc1
-  SUITE_SHA: 8ed396df6e4936bd0b0a499be71092d68b718a3153ac7df0584c332830409458
+  SUITE_SHA: bee3c41acaca147880fe7592f6ebfe6caafb3b423a10ed33dc6a2e1ccbd7f928
+  PACKAGING_RUN: "46245012735"
+  PACKAGING_FLOW: "f2a32ea7fa00d5d0f23fb549f17f79d088610b4d"
+  PACKAGED_APK: "26a5cf641afacf196e54b2d696ceb774dfcd149f0948942b789e0ee4b7480d77"
 jobs:
-  package:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ inputs.candidate }}
-          persist-credentials: false
-      - name: 锁定输入
-        run: test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE"
-      - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '17'}
-      - uses: gradle/actions/setup-gradle@v4
-        with: {gradle-version: '9.3.1', cache-read-only: true}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with: {node-version: '24.22.3'}
-      - name: 绑定 Android 工具链、JS 锁文件与 APK
-        env:
-          CARGO_BUILD_JOBS: '3'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-        run: |
-          rustup target add x86_64-linux-android
-          sdk="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
-          test -x "$sdk"
-          "$sdk" 'platforms;android-36' 'ndk;28.2.13676358'
-          npm install --global pnpm@10.33.2
-          pnpm --dir clients/web install --frozen-lockfile
-          gradle -p clients/android :app:assembleDebug -PparkAbis=x86_64 --max-workers=2 --no-daemon
-          mkdir -p package
-          cp clients/android/app/build/outputs/apk/debug/app-debug.apk package/park-debug.apk
-          python3 - <<'PY'
-          import pathlib,json,hashlib,os
-          p=pathlib.Path('package/park-debug.apk')
-          (p.parent/'android-source.json').write_text(json.dumps(dict(source=os.environ['EXPECTED_CANDIDATE'],workflow=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],apk=hashlib.sha256(p.read_bytes()).hexdigest())))
-          PY
-      - uses: actions/upload-artifact@v4
-        with: {name: android-increment-package, path: package, if-no-files-found: error}
   tasks:
-    needs: package
     strategy:
       fail-fast: false
       matrix: {host: [phone, tablet]}
@@ -61,7 +27,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: '${{ inputs.candidate }}', persist-credentials: false}
       - uses: actions/download-artifact@v4
-        with: {name: android-increment-package, path: package}
+        with: {name: android-increment-package, path: package, run-id: "46245012735", github-token: '${{ github.token }}'}
       - name: 校验驱动与夹具
         env: {PAYLOAD: '${{ inputs.suite }}'}
         run: |
@@ -87,6 +53,7 @@ jobs:
           sdk="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
           test -x "$sdk"
           export PATH="$(dirname "$sdk"):$ANDROID_HOME/platform-tools:$PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           "$sdk" 'system-images;android-35;google_apis;x86_64' 'emulator' 'platform-tools'
           name=Increment-Phone
           profile=pixel_5
