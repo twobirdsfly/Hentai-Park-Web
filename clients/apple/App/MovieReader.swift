@@ -103,7 +103,7 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
   private var draining: Task<Void, Never>?
 
   func load(key: ChapterKey, title: String, incognito: Bool, library: SourceLibrary?, bundle: ChapterKey?,
-            recording: RecordingVolume?, line: Line?, playlistPermission: AuthorPlaylistPermission?)
+            recording: RecordingVolume?, line: Line?, playlistPermission: AuthorPlaylistPermission?, initialOffsetMS:Int64?=nil)
     async
   {
     let closed = close()
@@ -172,11 +172,17 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
       let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
       preparingPlayer = player
       let end = playbackSeconds(time.seconds).flatMap { $0 > 0 ? $0 : nil }
-      let start = min(end ?? Int64.max, max(0, previous?.positionSeconds ?? 0))
-      if start > 0 {
+      let savedStart=min(end ?? Int64.max,max(0,previous?.positionSeconds ?? 0))
+      var seekTime=CMTime(value:savedStart,timescale:1)
+      if let ms=initialOffsetMS {
+        let exact=CMTime(value:max(0,ms),timescale:1000)
+        seekTime=time.isNumeric && time.seconds>0 ? CMTimeMinimum(exact,time) : exact
+      }
+      let start=playbackSeconds(seekTime.seconds,duration:end) ?? 0
+      if seekTime.value > 0 {
         let reached: Bool = await withCheckedContinuation { done in
           player.seek(
-            to: CMTime(value: start, timescale: 1), toleranceBefore: .zero, toleranceAfter: .zero
+            to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero
           ) {
             done.resume(returning: $0)
           }
@@ -800,14 +806,14 @@ struct MovieReader: View {
     .task(id: retry) {
       webReady = false
       webFailed = false
+      let requestedMS=tracks.isEmpty ? nil : voiceTimeline?.requestedOffset(key.chapterId)
       await playback.load(
         key: key, title: title, incognito: incognito, library: library, bundle: bundle, recording: recording, line: line,
-        playlistPermission: playlistPermission)
+        playlistPermission: playlistPermission,initialOffsetMS:requestedMS)
+      guard !Task.isCancelled else{return}
       if let state=voiceTimeline, !tracks.isEmpty, let player=playback.player {
         if let seconds=player.currentItem?.duration.seconds {state.length(key.chapterId,seconds)}
-        if let ms=state.take(key.chapterId) {
-          player.seek(to:CMTime(value:ms,timescale:1000), toleranceBefore:.zero,toleranceAfter:.zero)
-        }
+        if let requestedMS {state.acknowledge(key.chapterId,ms:requestedMS)}
       }
       if voiceAudio, let opened=playback.session {
         let value=(try? await opened.voiceBackgroundEnabled()) ?? false

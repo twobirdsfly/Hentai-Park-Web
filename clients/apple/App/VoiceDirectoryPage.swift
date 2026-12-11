@@ -36,7 +36,8 @@ struct VoiceTimelineGeometry {
     let n=Int64((seconds*1000).rounded());if n>0 && durations[id] != n{durations[id]=n}
   }
   func request(_ id:String,_ ms:Int64){pending=(id,max(0,ms))}
-  func take(_ id:String)->Int64?{guard let p=pending,p.0==id else{return nil};pending=nil;return p.1}
+  func requestedOffset(_ id:String)->Int64?{pending.flatMap{$0.0==id ? $0.1:nil}}
+  func acknowledge(_ id:String,ms:Int64){if let p=pending,p.0==id,p.1==ms{pending=nil}}
   func cancel(){pending=nil}
   func clear(){pending=nil;durations=[:];joined=false}
 }
